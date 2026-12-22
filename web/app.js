@@ -70,6 +70,11 @@ const DOUBLE_TAP_MS = 320;
 const TAP_MAX_MS = 260;
 const TAP_MAX_MOVE = 12;
 const TRACKPAD_SENSITIVITY = 1.4;
+const DIRECT_PRESS_DELAY = 70;
+const DIRECT_MOVE_THRESHOLD = 10;
+const TOUCH_WHEEL_SCALE = 6.0;
+const WHEEL_DETENT = 120;
+const WHEEL_ACCUM_STEP = 60;
 
 const state = {
   ws: null,
@@ -500,6 +505,17 @@ function closePeer() {
   moveQueue.relDx = 0;
   moveQueue.relDy = 0;
   pressedButtons.clear();
+  wheelAccum.x = 0;
+  wheelAccum.y = 0;
+  cancelDirectTimer();
+  touch.pointers.clear();
+  touch.mode = 'idle';
+  touch.centroid = null;
+  touch.directId = null;
+  touch.directPending = false;
+  touch.directPressed = false;
+  touch.scrollAccumX = 0;
+  touch.scrollAccumY = 0;
 }
 
 function endSession(reason, notifyServer = true) {
@@ -1011,6 +1027,7 @@ function clientToNormalized(clientX, clientY) {
  * ========================================================================= */
 
 const pressedButtons = new Set();
+const wheelAccum = { x: 0, y: 0 };
 
 function mapMouseButton(button) {
   if (button === 0) return 0;
@@ -1028,12 +1045,34 @@ function normalizeWheelDelta(delta, deltaMode) {
 function onWheel(e) {
   if (!state.inSession) return;
   e.preventDefault();
-  const dx = Math.round(normalizeWheelDelta(e.deltaX || 0, e.deltaMode));
-  let dy = Math.round(normalizeWheelDelta(e.deltaY || 0, e.deltaMode));
+  const rawDx = normalizeWheelDelta(e.deltaX || 0, e.deltaMode);
+  const rawDy = normalizeWheelDelta(e.deltaY || 0, e.deltaMode);
+  if (!rawDx && !rawDy) return;
   // DOM deltaY > 0 = scroll down; Win32 wheel delta is +120 for scroll up.
-  dy = -dy;
-  if (!dx && !dy) return;
-  sendControl({ t: 'mw', dx, dy });
+  const inX = rawDx;
+  const inY = -rawDy;
+
+  const isNotch =
+    e.deltaMode !== 0 ||
+    Math.abs(inX) >= WHEEL_ACCUM_STEP ||
+    Math.abs(inY) >= WHEEL_ACCUM_STEP;
+  if (isNotch) {
+    const dx = Math.round(inX);
+    const dy = Math.round(inY);
+    if (dx || dy) sendControl({ t: 'mw', dx, dy });
+    wheelAccum.x = 0;
+    wheelAccum.y = 0;
+    return;
+  }
+
+  wheelAccum.x += inX;
+  wheelAccum.y += inY;
+  const stepX = Math.trunc(wheelAccum.x / WHEEL_ACCUM_STEP) * WHEEL_ACCUM_STEP;
+  const stepY = Math.trunc(wheelAccum.y / WHEEL_ACCUM_STEP) * WHEEL_ACCUM_STEP;
+  if (!stepX && !stepY) return;
+  wheelAccum.x -= stepX;
+  wheelAccum.y -= stepY;
+  sendControl({ t: 'mw', dx: stepX, dy: stepY });
 }
 
 function onPointerDown(e) {
@@ -1202,11 +1241,16 @@ const touch = {
   startT: 0,
   moved: 0,
   scrollMoved: 0,
+  scrollAccumX: 0,
+  scrollAccumY: 0,
   centroid: null,
   lastTapEnd: 0,
   pendingDrag: false,
   dragTimer: null,
   directId: null,
+  directPending: false,
+  directPressed: false,
+  directTimer: null,
 };
 
 function twoFingerCentroid() {
@@ -1226,6 +1270,35 @@ function cancelDragTimer() {
   }
 }
 
+function cancelDirectTimer() {
+  if (touch.directTimer) {
+    clearTimeout(touch.directTimer);
+    touch.directTimer = null;
+  }
+}
+
+function pressDirect() {
+  if (!state.inSession || touch.mode !== 'direct' || !touch.directId) return;
+  if (touch.directPressed) return;
+  const p = touch.pointers.get(touch.directId);
+  if (!p) return;
+  cancelDirectTimer();
+  touch.directPending = false;
+  touch.directPressed = true;
+  const { x, y } = clientToNormalized(p.x, p.y);
+  queueAbsMove(x, y);
+  sendControl({ t: 'mb', b: 0, d: 1, x: round4(x), y: round4(y) });
+}
+
+function flushTouchWheel() {
+  const stepX = Math.trunc(touch.scrollAccumX / WHEEL_DETENT) * WHEEL_DETENT;
+  const stepY = Math.trunc(touch.scrollAccumY / WHEEL_DETENT) * WHEEL_DETENT;
+  if (!stepX && !stepY) return;
+  touch.scrollAccumX -= stepX;
+  touch.scrollAccumY -= stepY;
+  sendControl({ t: 'mw', dx: stepX, dy: stepY });
+}
+
 function handleTouchDown(e) {
   const now = performance.now();
   const prevCount = touch.pointers.size;
@@ -1242,14 +1315,49 @@ function handleTouchDown(e) {
     /* ignore */
   }
 
-  if (state.touchMode === 'direct') {
-    if (prevCount === 0) {
-      touch.mode = 'direct';
-      touch.directId = e.pointerId;
-      const { x, y } = clientToNormalized(e.clientX, e.clientY);
-      queueAbsMove(x, y);
-      sendControl({ t: 'mb', b: 0, d: 1, x: round4(x), y: round4(y) });
+  // A second finger always initiates two-finger scrolling (Trackpad and Direct).
+  if (touch.pointers.size === 2) {
+    if (touch.mode === 'drag') return; // ignore extra finger during drag
+    if (touch.mode === 'direct') {
+      cancelDirectTimer();
+      if (touch.directPressed) {
+        sendControl({ t: 'mb', b: 0, d: 0 });
+      }
+      touch.directPending = false;
+      touch.directPressed = false;
+      touch.directId = null;
     }
+    touch.mode = 'scroll';
+    touch.startT = now;
+    touch.scrollMoved = 0;
+    touch.scrollAccumX = 0;
+    touch.scrollAccumY = 0;
+    touch.pendingDrag = false;
+    cancelDragTimer();
+    touch.centroid = twoFingerCentroid();
+    if (touch.centroid) {
+      const { x, y } = clientToNormalized(touch.centroid.x, touch.centroid.y);
+      queueAbsMove(x, y);
+    }
+    return;
+  }
+
+  if (touch.pointers.size > 2) return;
+
+  if (state.touchMode === 'direct') {
+    touch.mode = 'direct';
+    touch.directId = e.pointerId;
+    touch.moved = 0;
+    touch.startT = now;
+    touch.directPending = true;
+    touch.directPressed = false;
+    const { x, y } = clientToNormalized(e.clientX, e.clientY);
+    queueAbsMove(x, y);
+    cancelDirectTimer();
+    touch.directTimer = setTimeout(() => {
+      touch.directTimer = null;
+      pressDirect();
+    }, DIRECT_PRESS_DELAY);
     return;
   }
 
@@ -1268,14 +1376,6 @@ function handleTouchDown(e) {
     touch.mode = 'single';
     touch.moved = 0;
     touch.startT = now;
-  } else if (touch.pointers.size === 2) {
-    if (touch.mode === 'drag') return; // ignore extra finger during drag
-    touch.mode = 'scroll';
-    touch.startT = now;
-    touch.scrollMoved = 0;
-    touch.centroid = twoFingerCentroid();
-    touch.pendingDrag = false;
-    cancelDragTimer();
   }
 }
 
@@ -1286,9 +1386,15 @@ function handleTouchMove(e) {
   const prevY = p.y;
   p.x = e.clientX;
   p.y = e.clientY;
+  const pdx = e.clientX - prevX;
+  const pdy = e.clientY - prevY;
 
-  if (state.touchMode === 'direct') {
-    if (touch.mode === 'direct' && e.pointerId === touch.directId) {
+  if (touch.mode === 'direct') {
+    if (e.pointerId === touch.directId) {
+      touch.moved += Math.hypot(pdx, pdy);
+      if (touch.directPending && touch.moved > DIRECT_MOVE_THRESHOLD) {
+        pressDirect();
+      }
       const { x, y } = clientToNormalized(e.clientX, e.clientY);
       queueAbsMove(x, y);
     }
@@ -1296,11 +1402,9 @@ function handleTouchMove(e) {
   }
 
   if (touch.mode === 'single' || touch.mode === 'drag') {
-    const dx = e.clientX - prevX;
-    const dy = e.clientY - prevY;
-    if (!dx && !dy) return;
-    touch.moved += Math.hypot(dx, dy);
-    queueRelMove(dx * TRACKPAD_SENSITIVITY, dy * TRACKPAD_SENSITIVITY);
+    if (!pdx && !pdy) return;
+    touch.moved += Math.hypot(pdx, pdy);
+    queueRelMove(pdx * TRACKPAD_SENSITIVITY, pdy * TRACKPAD_SENSITIVITY);
     return;
   }
 
@@ -1311,12 +1415,11 @@ function handleTouchMove(e) {
       const dy = c.y - touch.centroid.y;
       if (dx || dy) {
         touch.scrollMoved += Math.hypot(dx, dy);
-        // Natural touch scrolling: finger down => wheel up (+)
-        sendControl({
-          t: 'mw',
-          dx: Math.round(dx * 1.5),
-          dy: Math.round(dy * 1.5),
-        });
+        // Natural touch scrolling: finger down => wheel up (+),
+        // finger left => wheel right (+ on Win32 HWHEEL).
+        touch.scrollAccumX -= dx * TOUCH_WHEEL_SCALE;
+        touch.scrollAccumY += dy * TOUCH_WHEEL_SCALE;
+        flushTouchWheel();
       }
     }
     touch.centroid = c;
@@ -1330,16 +1433,26 @@ function handleTouchUp(e) {
   const now = performance.now();
   const isCancel = e.type === 'pointercancel';
 
-  if (state.touchMode === 'direct') {
-    if (touch.mode === 'direct' && e.pointerId === touch.directId) {
+  if (touch.mode === 'direct') {
+    if (e.pointerId !== touch.directId) return;
+    cancelDirectTimer();
+    if (!isCancel) {
+      const { x, y } = clientToNormalized(e.clientX, e.clientY);
+      queueAbsMove(x, y);
+    }
+    if (touch.directPending) {
+      touch.directPending = false;
       if (!isCancel) {
         const { x, y } = clientToNormalized(e.clientX, e.clientY);
-        queueAbsMove(x, y);
+        sendControl({ t: 'mb', b: 0, d: 1, x: round4(x), y: round4(y) });
+        sendControl({ t: 'mb', b: 0, d: 0 });
       }
+    } else if (touch.directPressed) {
       sendControl({ t: 'mb', b: 0, d: 0 });
-      touch.mode = 'idle';
-      touch.directId = null;
     }
+    touch.directPressed = false;
+    touch.directId = null;
+    touch.mode = 'idle';
     return;
   }
 
@@ -1384,11 +1497,17 @@ function handleTouchUp(e) {
       touch.mode = 'idle';
       touch.centroid = null;
       touch.pendingDrag = false;
+      touch.scrollAccumX = 0;
+      touch.scrollAccumY = 0;
       cancelDragTimer();
     } else if (touch.pointers.size === 1) {
       // One finger lifted mid-scroll; wait until all fingers are up
       touch.mode = 'scroll-wait';
       touch.centroid = null;
+      touch.scrollAccumX = 0;
+      touch.scrollAccumY = 0;
+    } else {
+      touch.centroid = twoFingerCentroid();
     }
     return;
   }
@@ -1853,6 +1972,20 @@ function wireEvents() {
   els.inputLayer.addEventListener('pointermove', onPointerMove);
   els.inputLayer.addEventListener('pointerup', onPointerUp);
   els.inputLayer.addEventListener('pointercancel', onPointerUp);
+  els.inputLayer.addEventListener(
+    'touchstart',
+    (e) => {
+      if (state.inSession) e.preventDefault();
+    },
+    { passive: false }
+  );
+  els.inputLayer.addEventListener(
+    'touchmove',
+    (e) => {
+      if (state.inSession) e.preventDefault();
+    },
+    { passive: false }
+  );
   els.inputLayer.addEventListener('contextmenu', (e) => e.preventDefault());
   els.inputLayer.addEventListener('wheel', onWheel, { passive: false });
   els.inputLayer.addEventListener('dblclick', (e) => e.preventDefault());
@@ -2059,6 +2192,8 @@ function wireEvents() {
 
   /* Prevent iOS pinch / double-tap zoom on the app chrome */
   document.addEventListener('gesturestart', (e) => e.preventDefault());
+  document.addEventListener('gesturechange', (e) => e.preventDefault());
+  document.addEventListener('gestureend', (e) => e.preventDefault());
 }
 
 /* =========================================================================
