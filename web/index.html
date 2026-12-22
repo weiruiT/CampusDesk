@@ -46,6 +46,7 @@
             <button id="btnMode" class="hud-btn" title="Toggle trackpad / direct touch">Mode: Trackpad</button>
             <button id="btnKeyframe" class="hud-btn" title="Request IDR keyframe">Keyframe</button>
             <button id="btnFullscreen" class="hud-btn" title="Toggle fullscreen">Fullscreen</button>
+            <button id="btnLiveKeyboard" class="hud-btn" title="Toggle live virtual keyboard">⌨ Keyboard</button>
             <button id="btnShortcutsToggle" class="hud-btn" title="Toggle coding shortcut bar">Shortcuts</button>
             <button id="btnDisconnect" class="hud-btn danger" title="Disconnect">Disconnect</button>
           </div>
@@ -124,6 +125,33 @@
         </div>
       </div>
     </section>
+
+    <!-- Live virtual keyboard input bridge (kept invisible; must stay focusable) -->
+    <textarea id="liveKeyInput" class="live-key-input" aria-label="Live keyboard input" rows="1"
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send"></textarea>
+
+    <!-- Keyboard-docked compact coding accessory strip -->
+    <div id="kbDock" class="kb-dock hidden" role="toolbar" aria-label="Virtual keyboard shortcuts">
+      <div class="kb-dock-scroll">
+        <button class="key-btn" type="button" data-code="Escape">Esc</button>
+        <button class="key-btn" type="button" data-code="Tab">Tab</button>
+        <button class="key-btn mod-btn" type="button" data-mod="ctrl">Ctrl</button>
+        <button class="key-btn mod-btn" type="button" data-mod="alt">Alt</button>
+        <button class="key-btn mod-btn" type="button" data-mod="shift">Shift</button>
+        <button class="key-btn mod-btn" type="button" data-mod="win">Win</button>
+        <button class="key-btn" type="button" data-code="ArrowLeft">←</button>
+        <button class="key-btn" type="button" data-code="ArrowUp">↑</button>
+        <button class="key-btn" type="button" data-code="ArrowDown">↓</button>
+        <button class="key-btn" type="button" data-code="ArrowRight">→</button>
+        <button class="key-btn" type="button" data-code="Home">Home</button>
+        <button class="key-btn" type="button" data-code="End">End</button>
+        <button class="key-btn" type="button" data-code="Delete">Del</button>
+        <button class="key-btn combo-btn" type="button" data-combo="ctrl+c">Ctrl+C</button>
+        <button class="key-btn combo-btn" type="button" data-combo="ctrl+v">Ctrl+V</button>
+        <button class="key-btn combo-btn" type="button" data-combo="ctrl+s">Ctrl+S</button>
+        <button id="btnKeyboardDone" class="key-btn kb-done" type="button">Done / Hide ⌨</button>
+      </div>
+    </div>
 
     <!-- Connect overlay -->
     <div id="connectOverlay" class="overlay">

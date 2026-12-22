@@ -326,6 +326,78 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .action-btn.primary { background: var(--accent); border-color: var(--accent); color: #04121d; font-weight: 600; }
 .action-btn:active { transform: scale(0.97); }
 
+/* ---------- Live virtual keyboard ---------- */
+
+#liveKeyInput,
+.live-key-input {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  outline: none;
+  opacity: 0.01;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px; /* prevents iOS focus zoom */
+  line-height: 16px;
+  resize: none;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: -1;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.kb-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 45;
+  background: rgba(11, 15, 23, 0.97);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  padding: 6px calc(8px + var(--safe-right)) 6px calc(8px + var(--safe-left));
+}
+
+.kb-dock-scroll {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  padding: 1px 0;
+}
+.kb-dock-scroll::-webkit-scrollbar { display: none; }
+
+.kb-dock .key-btn {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  min-width: 42px;
+  font-size: 13px;
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.kb-dock .key-btn.kb-done {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* ---------- Connect overlay ---------- */
 
 .overlay {
@@ -408,6 +480,15 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 }
 .primary:active { transform: scale(0.99); }
 .primary:disabled { opacity: 0.5; cursor: default; }
+.primary.secondary {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: none;
+}
+.primary.secondary:hover { border-color: var(--accent); color: var(--accent); }
+.primary.secondary:disabled { opacity: 0.5; }
 .wide-btn { width: 100%; padding: 12px; font-size: 15px; }
 
 .status-line {

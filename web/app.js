@@ -38,8 +38,13 @@ const els = {
   btnMode: $('btnMode'),
   btnKeyframe: $('btnKeyframe'),
   btnFullscreen: $('btnFullscreen'),
+  btnLiveKeyboard: $('btnLiveKeyboard'),
   btnShortcutsToggle: $('btnShortcutsToggle'),
   btnDisconnect: $('btnDisconnect'),
+
+  kbDock: $('kbDock'),
+  btnKeyboardDone: $('btnKeyboardDone'),
+  liveKeyInput: $('liveKeyInput'),
 
   clipBanner: $('clipBanner'),
   clipBannerText: $('clipBannerText'),
@@ -87,6 +92,7 @@ const state = {
 
   touchMode: TOUCH_DEVICE ? 'trackpad' : 'direct',
   stickyMods: new Set(),
+  liveKeyboard: false,
 
   rtt: null,
   fps: 0,
@@ -211,7 +217,11 @@ function connectToServer() {
   state.authed = false;
   state.clientId = null;
   state.wsReady = false;
+  state.hosts = [];
+  renderHosts();
   els.btnConnect.disabled = true;
+  els.btnConnect.classList.remove('secondary');
+  els.btnConnect.textContent = 'Connecting…';
   setConnectStatus('Connecting to signaling server…', 'warn');
   loadConfig();
 
@@ -219,7 +229,7 @@ function connectToServer() {
   try {
     ws = new WebSocket(wsUrl());
   } catch (err) {
-    els.btnConnect.disabled = false;
+    resetConnectButton('Reconnect');
     setConnectStatus('Unable to open WebSocket', 'err');
     return;
   }
@@ -251,13 +261,19 @@ function connectToServer() {
     state.wsReady = false;
     state.authed = false;
     state.clientId = null;
-    els.btnConnect.disabled = false;
+    resetConnectButton('Reconnect');
     if (state.inSession) {
       endSession('Signaling connection closed', false);
     }
     setConnectStatus('Signaling disconnected — reconnect to continue', 'err');
     updateHosts([]);
   };
+}
+
+function resetConnectButton(label) {
+  els.btnConnect.disabled = false;
+  els.btnConnect.classList.remove('secondary');
+  els.btnConnect.textContent = label || 'Connect to Server';
 }
 
 function handleSignal(raw) {
@@ -274,8 +290,9 @@ function handleSignal(raw) {
       state.authed = true;
       state.clientId = msg.clientId || null;
       els.btnConnect.disabled = false;
-      els.btnConnect.textContent = 'Reconnect';
-      setConnectStatus('Connected to server', 'ok');
+      els.btnConnect.classList.add('secondary');
+      els.btnConnect.textContent = 'Connected · Reconnect';
+      setConnectStatus('Connected — tap Connect on a host below', 'ok');
       updateHosts(msg.hosts || []);
       break;
 
@@ -319,7 +336,8 @@ function handleServerError(msg) {
   if (code === 'unauthorized') {
     state.authed = false;
     state.clientId = null;
-    els.btnConnect.disabled = false;
+    state.hosts = [];
+    resetConnectButton('Connect to Server');
     updateHosts([]);
     setConnectStatus('Unauthorized — invalid token', 'err');
   }
@@ -402,6 +420,7 @@ function connectToHost(host) {
   if (state.inSession) {
     endSession('', true);
   }
+  if (state.liveKeyboard) closeLiveKeyboard();
 
   state.hostId = host.hostId;
   state.hostName = host.hostName || host.hostId;
@@ -492,6 +511,7 @@ function endSession(reason, notifyServer = true) {
   }
   closePeer();
   clearStickyModifiers(false);
+  closeLiveKeyboard();
 
   state.inSession = false;
   state.hostId = null;
@@ -1148,7 +1168,9 @@ function isEditableTarget(target) {
 }
 
 function onKeyDown(e) {
-  if (!state.inSession || isEditableTarget(e.target)) return;
+  if (!state.inSession) return;
+  if (e.target === els.liveKeyInput) return;
+  if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
   e.preventDefault();
   if (e.repeat) return;
@@ -1159,7 +1181,9 @@ function onKeyDown(e) {
 }
 
 function onKeyUp(e) {
-  if (!state.inSession || isEditableTarget(e.target)) return;
+  if (!state.inSession) return;
+  if (e.target === els.liveKeyInput) return;
+  if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
   e.preventDefault();
   const code = e.code || e.key || '';
@@ -1413,6 +1437,12 @@ function clearStickyModifiers(sendUp) {
     .forEach((b) => b.classList.remove('active'));
 }
 
+function setModButtonsActive(mod, active) {
+  document.querySelectorAll('.mod-btn[data-mod="' + mod + '"]').forEach((b) => {
+    b.classList.toggle('active', active);
+  });
+}
+
 function toggleShortcuts(show) {
   const panel = els.shortcutPanel;
   const willShow =
@@ -1431,6 +1461,334 @@ function sendTextInput() {
   if (!text || !state.inSession) return;
   sendControl({ t: 'text', s: text });
   els.textInput.value = '';
+}
+
+/* =========================================================================
+ * Live virtual keyboard (iPadOS / mobile soft keyboard bridge)
+ * ========================================================================= */
+
+const LIVE_SENTINEL = '\u200B';
+
+const CHAR_KEY_MAP = (() => {
+  const map = {};
+  for (let i = 0; i < 26; i++) {
+    const upper = String.fromCharCode(65 + i);
+    const code = 'Key' + upper;
+    const vk = 65 + i;
+    map[upper.toLowerCase()] = { code, vk, shift: false };
+    map[upper] = { code, vk, shift: true };
+  }
+  for (let i = 0; i < 10; i++) {
+    map[String(i)] = { code: 'Digit' + i, vk: 48 + i, shift: false };
+  }
+  const punct = {
+    '-': ['Minus', 189, false],
+    '=': ['Equal', 187, false],
+    '[': ['BracketLeft', 219, false],
+    ']': ['BracketRight', 221, false],
+    '\\': ['Backslash', 220, false],
+    ';': ['Semicolon', 186, false],
+    "'": ['Quote', 222, false],
+    '`': ['Backquote', 192, false],
+    ',': ['Comma', 188, false],
+    '.': ['Period', 190, false],
+    '/': ['Slash', 191, false],
+    '_': ['Minus', 189, true],
+    '+': ['Equal', 187, true],
+    '{': ['BracketLeft', 219, true],
+    '}': ['BracketRight', 221, true],
+    '|': ['Backslash', 220, true],
+    ':': ['Semicolon', 186, true],
+    '"': ['Quote', 222, true],
+    '~': ['Backquote', 192, true],
+    '<': ['Comma', 188, true],
+    '>': ['Period', 190, true],
+    '?': ['Slash', 191, true],
+    '!': ['Digit1', 49, true],
+    '@': ['Digit2', 50, true],
+    '#': ['Digit3', 51, true],
+    '$': ['Digit4', 52, true],
+    '%': ['Digit5', 53, true],
+    '^': ['Digit6', 54, true],
+    '&': ['Digit7', 55, true],
+    '*': ['Digit8', 56, true],
+    '(': ['Digit9', 57, true],
+    ')': ['Digit0', 48, true],
+  };
+  for (const ch of Object.keys(punct)) {
+    const [code, vk, shift] = punct[ch];
+    map[ch] = { code, vk, shift };
+  }
+  return map;
+})();
+
+const live = {
+  composing: false,
+  justComposed: false,
+  handled: false,
+  dockInteractAt: 0,
+};
+
+let liveBlurTimer = null;
+
+function resetLiveInput() {
+  const el = els.liveKeyInput;
+  if (!el) return;
+  if (el.value !== LIVE_SENTINEL) el.value = LIVE_SENTINEL;
+  if (document.activeElement === el) {
+    try {
+      el.setSelectionRange(LIVE_SENTINEL.length, LIVE_SENTINEL.length);
+    } catch (err) {
+      /* ignore */
+    }
+  }
+}
+
+function keepLiveKeyboardFocus() {
+  if (!state.liveKeyboard) return;
+  const el = els.liveKeyInput;
+  if (!el) return;
+  if (document.activeElement === el) return;
+  if (el.value !== LIVE_SENTINEL) el.value = LIVE_SENTINEL;
+  try {
+    el.focus({ preventScroll: true });
+  } catch (err) {
+    el.focus();
+  }
+  try {
+    el.setSelectionRange(LIVE_SENTINEL.length, LIVE_SENTINEL.length);
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+function sendKeyTap(code, vkFallback) {
+  if (!state.inSession) return;
+  const vk = codeToVk(code, vkFallback);
+  sendControl({ t: 'kb', code, vk, d: 1 });
+  sendControl({ t: 'kb', code, vk, d: 0 });
+}
+
+function dispatchLiveText(text) {
+  if (!state.inSession || !text) return;
+  if (text.length === 1) {
+    const hasChordMod =
+      state.stickyMods.has('ctrl') ||
+      state.stickyMods.has('alt') ||
+      state.stickyMods.has('win');
+    const key = CHAR_KEY_MAP[text];
+    if (hasChordMod && key) {
+      const needShift = key.shift && !state.stickyMods.has('shift');
+      if (needShift) {
+        sendControl({ t: 'kb', code: 'ShiftLeft', vk: 160, d: 1 });
+      }
+      sendControl({ t: 'kb', code: key.code, vk: key.vk, d: 1 });
+      sendControl({ t: 'kb', code: key.code, vk: key.vk, d: 0 });
+      if (needShift) {
+        sendControl({ t: 'kb', code: 'ShiftLeft', vk: 160, d: 0 });
+      }
+      clearStickyModifiers(true);
+      return;
+    }
+  }
+  sendControl({ t: 'text', s: text });
+}
+
+function onLiveCompositionStart() {
+  live.composing = true;
+  live.justComposed = false;
+}
+
+function onLiveCompositionUpdate() {
+  live.composing = true;
+}
+
+function onLiveCompositionEnd(e) {
+  live.composing = false;
+  const current = els.liveKeyInput.value.replace(/\u200B/g, '');
+  const composed = typeof e.data === 'string' && e.data ? e.data : current;
+  live.justComposed = true;
+  setTimeout(() => {
+    live.justComposed = false;
+  }, 0);
+  if (state.inSession && composed) {
+    sendControl({ t: 'text', s: composed });
+  }
+  resetLiveInput();
+}
+
+function onLiveBeforeInput(e) {
+  if (!state.inSession) return;
+  if (live.composing || e.isComposing) return;
+  const t = e.inputType || '';
+  if (t.indexOf('Composition') !== -1) return;
+  live.justComposed = false;
+
+  const isBackspace =
+    t === 'deleteContentBackward' ||
+    t === 'deleteWordBackward' ||
+    t === 'deleteSoftLineBackward' ||
+    t === 'deleteHardLineBackward';
+  const isDelete = t === 'deleteContentForward' || t === 'deleteWordForward';
+  const isEnter = t === 'insertLineBreak' || t === 'insertParagraph';
+
+  if (!isBackspace && !isDelete && !isEnter) return;
+  e.preventDefault();
+  live.handled = true;
+  setTimeout(() => {
+    live.handled = false;
+  }, 0);
+  if (isBackspace) sendKeyTap('Backspace');
+  else if (isDelete) sendKeyTap('Delete');
+  else sendKeyTap('Enter');
+  resetLiveInput();
+}
+
+function onLiveInput(e) {
+  if (!state.inSession) {
+    resetLiveInput();
+    return;
+  }
+  if (live.composing || e.isComposing) return;
+  if (live.justComposed) {
+    live.justComposed = false;
+    resetLiveInput();
+    return;
+  }
+  if (live.handled) {
+    live.handled = false;
+    resetLiveInput();
+    return;
+  }
+  const type = e.inputType || '';
+  const text = els.liveKeyInput.value.replace(/\u200B/g, '');
+
+  if (type === 'insertLineBreak' || type === 'insertParagraph') {
+    sendKeyTap('Enter');
+    resetLiveInput();
+    return;
+  }
+  if (type === 'deleteContentForward' || type === 'deleteWordForward') {
+    sendKeyTap('Delete');
+    resetLiveInput();
+    return;
+  }
+  if (type.indexOf('delete') === 0 || (!type && !text)) {
+    if (!text) sendKeyTap('Backspace');
+    resetLiveInput();
+    return;
+  }
+  if (!text) {
+    resetLiveInput();
+    return;
+  }
+  dispatchLiveText(text);
+  resetLiveInput();
+}
+
+function onLiveKeyDown(e) {
+  if (!state.inSession) return;
+  if (live.composing || e.isComposing || e.keyCode === 229) return;
+  const key = e.key || '';
+  let code = '';
+  if (
+    key === 'Enter' ||
+    key === 'Backspace' ||
+    key === 'Escape' ||
+    key === 'Tab' ||
+    key === 'Delete' ||
+    key === 'Insert' ||
+    key === 'Home' ||
+    key === 'End' ||
+    key === 'PageUp' ||
+    key === 'PageDown'
+  ) {
+    code = key;
+  } else if (/^Arrow(Left|Up|Right|Down)$/.test(key)) {
+    code = key;
+  } else if (/^F([1-9]|1[0-2])$/.test(key)) {
+    code = key;
+  }
+  if (!code) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  sendKeyTap(code, e.keyCode);
+  resetLiveInput();
+}
+
+function onLiveBlur() {
+  if (!state.liveKeyboard) return;
+  clearTimeout(liveBlurTimer);
+  liveBlurTimer = setTimeout(() => {
+    if (!state.liveKeyboard) return;
+    if (document.activeElement === els.liveKeyInput) return;
+    if (performance.now() - live.dockInteractAt < 700) return;
+    closeLiveKeyboard();
+  }, 180);
+}
+
+function syncVisualViewport() {
+  const vv = window.visualViewport;
+  const app = $('app');
+  if (!els.kbDock) return;
+  if (!vv) {
+    els.kbDock.style.bottom = '0px';
+    return;
+  }
+  const layoutH =
+    window.innerHeight || document.documentElement.clientHeight || vv.height;
+  const vh = Math.max(0, Math.round(vv.height));
+  const top = Math.max(0, Math.round(vv.offsetTop));
+  const bottomInset = Math.max(
+    0,
+    Math.round(layoutH - vv.height - vv.offsetTop)
+  );
+  if (app && vh > 0) {
+    app.style.top = top + 'px';
+    app.style.height = vh + 'px';
+    app.style.bottom = 'auto';
+  }
+  els.kbDock.style.bottom = bottomInset + 'px';
+}
+
+function openLiveKeyboard() {
+  if (!state.inSession) return;
+  clearTimeout(liveBlurTimer);
+  liveBlurTimer = null;
+  state.liveKeyboard = true;
+  els.kbDock.classList.remove('hidden');
+  els.btnLiveKeyboard.classList.add('active');
+  const el = els.liveKeyInput;
+  el.value = LIVE_SENTINEL;
+  // Must focus synchronously inside the user gesture (iPadOS Safari requirement).
+  try {
+    el.focus({ preventScroll: true });
+  } catch (err) {
+    el.focus();
+  }
+  resetLiveInput();
+  syncVisualViewport();
+}
+
+function closeLiveKeyboard() {
+  if (!state.liveKeyboard) {
+    els.kbDock.classList.add('hidden');
+    els.btnLiveKeyboard.classList.remove('active');
+    return;
+  }
+  clearTimeout(liveBlurTimer);
+  liveBlurTimer = null;
+  state.liveKeyboard = false;
+  live.composing = false;
+  live.justComposed = false;
+  live.handled = false;
+  els.kbDock.classList.add('hidden');
+  els.btnLiveKeyboard.classList.remove('active');
+  if (document.activeElement === els.liveKeyInput) {
+    els.liveKeyInput.blur();
+  }
+  resetLiveInput();
+  syncVisualViewport();
 }
 
 /* ---------- Clipboard ---------- */
@@ -1546,6 +1904,26 @@ function wireEvents() {
   els.btnShortcutsHide.addEventListener('click', () => {
     toggleShortcuts(false);
   });
+  els.btnLiveKeyboard.addEventListener('click', () => {
+    if (!state.inSession) return;
+    if (state.liveKeyboard) closeLiveKeyboard();
+    else openLiveKeyboard();
+  });
+  els.btnKeyboardDone.addEventListener('click', (e) => {
+    e.preventDefault();
+    closeLiveKeyboard();
+  });
+  els.kbDock.addEventListener('mousedown', (e) => e.preventDefault());
+  els.kbDock.addEventListener('pointerdown', () => {
+    live.dockInteractAt = performance.now();
+  });
+  els.liveKeyInput.addEventListener('compositionstart', onLiveCompositionStart);
+  els.liveKeyInput.addEventListener('compositionupdate', onLiveCompositionUpdate);
+  els.liveKeyInput.addEventListener('compositionend', onLiveCompositionEnd);
+  els.liveKeyInput.addEventListener('beforeinput', onLiveBeforeInput);
+  els.liveKeyInput.addEventListener('input', onLiveInput);
+  els.liveKeyInput.addEventListener('keydown', onLiveKeyDown);
+  els.liveKeyInput.addEventListener('blur', onLiveBlur);
   els.btnDisconnect.addEventListener('click', () => {
     endSession('Disconnected', true);
   });
@@ -1575,13 +1953,14 @@ function wireEvents() {
       if (state.stickyMods.has(mod)) {
         state.stickyMods.delete(mod);
         sendControl({ t: 'kb', code: info.code, vk: info.vk, d: 0 });
-        btn.classList.remove('active');
+        setModButtonsActive(mod, false);
       } else {
         state.stickyMods.add(mod);
         sendControl({ t: 'kb', code: info.code, vk: info.vk, d: 1 });
-        btn.classList.add('active');
+        setModButtonsActive(mod, true);
       }
-      btn.blur();
+      if (state.liveKeyboard) keepLiveKeyboardFocus();
+      else btn.blur();
     });
   });
 
@@ -1594,7 +1973,8 @@ function wireEvents() {
       sendControl({ t: 'kb', code, vk, d: 1 });
       sendControl({ t: 'kb', code, vk, d: 0 });
       flashButton(btn);
-      btn.blur();
+      if (state.liveKeyboard) keepLiveKeyboardFocus();
+      else btn.blur();
     });
   });
 
@@ -1627,7 +2007,8 @@ function wireEvents() {
         sendControl({ t: 'kb', code: m.code, vk: m.vk, d: 0 });
       }
       flashButton(btn);
-      btn.blur();
+      if (state.liveKeyboard) keepLiveKeyboardFocus();
+      else btn.blur();
     });
   });
 
@@ -1723,6 +2104,7 @@ function toggleFullscreen() {
 }
 
 function init() {
+  let savedTokenLoaded = false;
   try {
     const flag = localStorage.getItem('campusdesk.saveToken');
     const saved = localStorage.getItem('campusdesk.token');
@@ -1731,6 +2113,7 @@ function init() {
     } else if (saved) {
       els.tokenInput.value = saved;
       els.saveToken.checked = true;
+      savedTokenLoaded = true;
     }
   } catch (err) {
     /* storage unavailable */
@@ -1740,9 +2123,24 @@ function init() {
   state.iceServers = [];
   updateHud();
   renderHosts();
-  setConnectStatus('Not connected', 'off');
+  setConnectStatus(
+    savedTokenLoaded ? 'Saved token loaded — tap Connect to Server' : 'Not connected',
+    'off'
+  );
   wireEvents();
   loadConfig();
+
+  if (els.liveKeyInput) els.liveKeyInput.value = LIVE_SENTINEL;
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncVisualViewport);
+    window.visualViewport.addEventListener('scroll', syncVisualViewport);
+  }
+  window.addEventListener('resize', syncVisualViewport);
+  window.addEventListener('orientationchange', () => {
+    setTimeout(syncVisualViewport, 150);
+  });
+  syncVisualViewport();
 
   // Keep the video element muted for autoplay policies
   els.remoteVideo.muted = true;
