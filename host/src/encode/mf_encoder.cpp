@@ -419,7 +419,7 @@ bool MfEncoder::tryInitMft(Microsoft::WRL::ComPtr<IMFActivate> activate,
 }
 
 bool MfEncoder::configureTypes(const Config& cfg, std::string* error) {
-    const ULONG profilesToTry[] = {eAVEncH264VProfile_Main, eAVEncH264VProfile_Base};
+    const ULONG profilesToTry[] = {eAVEncH264VProfile_Base, eAVEncH264VProfile_Main};
     std::string lastError;
 
     auto makeInputType = [&](Microsoft::WRL::ComPtr<IMFMediaType>& type) -> HRESULT {
@@ -503,6 +503,8 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
     // Low latency, no B-frames for screen sharing responsiveness.
     setCodecValue(api, CODECAPI_AVLowLatencyMode, makeVariantBool(TRUE));
     setCodecValue(api, CODECAPI_AVEncMPVDefaultBPictureCount, makeVariantUI4(0));
+    // Constrained Baseline (profile-level-id=42e01f) disables CABAC.
+    setCodecValue(api, CODECAPI_AVEncH264CABACEnable, makeVariantBool(FALSE));
     setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
                   makeVariantUI4(eAVEncCommonRateControlMode_CBR));
     setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));

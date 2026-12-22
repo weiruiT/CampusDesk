@@ -38,6 +38,7 @@ public:
 
     // Enumerates all DXGI adapters and outputs that are attached to the desktop.
     static std::vector<MonitorInfo> enumerateMonitors();
+    static const char* rotationName(DXGI_MODE_ROTATION rotation);
 
     // Initializes Desktop Duplication on the selected attached monitor.
     bool init(int monitorIndex, std::string* error = nullptr);
@@ -56,10 +57,15 @@ public:
     bool isInitialized() const { return m_duplication != nullptr; }
     uint64_t frameCount() const { return m_frameCount; }
     bool pointerVisible() const { return m_pointerVisible; }
+    DXGI_MODE_ROTATION rotation() const { return m_rotation; }
+    int sourceWidth() const { return m_sourceWidth; }
+    int sourceHeight() const { return m_sourceHeight; }
 
 private:
     bool createDeviceAndDuplication(std::string* error);
     bool createStagingTexture(std::string* error);
+    bool ensureStagingTexture(int width, int height, DXGI_FORMAT format, std::string* error);
+    void updateOutputMetrics(IDXGIOutput* output, const DXGI_OUTDUPL_DESC* duplDesc);
     void releaseDuplication();
     void releaseAll();
     void updateOutputInfo();
@@ -77,6 +83,10 @@ private:
     RECT m_rect{};
     int m_width = 0;
     int m_height = 0;
+    DXGI_MODE_ROTATION m_rotation = DXGI_MODE_ROTATION_IDENTITY;
+    DXGI_FORMAT m_stagingFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    int m_sourceWidth = 0;
+    int m_sourceHeight = 0;
     uint64_t m_frameCount = 0;
 
     std::vector<uint8_t> m_pointerShape;

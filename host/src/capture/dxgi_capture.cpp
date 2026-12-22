@@ -18,6 +18,23 @@ DxgiCapture::DxgiCapture() = default;
 
 DxgiCapture::~DxgiCapture() { shutdown(); }
 
+const char* DxgiCapture::rotationName(DXGI_MODE_ROTATION rotation) {
+    switch (rotation) {
+        case DXGI_MODE_ROTATION_IDENTITY:
+            return "IDENTITY";
+        case DXGI_MODE_ROTATION_ROTATE90:
+            return "ROTATE90";
+        case DXGI_MODE_ROTATION_ROTATE180:
+            return "ROTATE180";
+        case DXGI_MODE_ROTATION_ROTATE270:
+            return "ROTATE270";
+        case DXGI_MODE_ROTATION_UNSPECIFIED:
+            return "UNSPECIFIED";
+        default:
+            return "UNKNOWN";
+    }
+}
+
 std::vector<MonitorInfo> DxgiCapture::enumerateMonitors() {
     std::vector<MonitorInfo> result;
 
@@ -190,22 +207,28 @@ bool DxgiCapture::createStagingTexture(std::string* error) {
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = static_cast<UINT>(m_width);
-    td.Height = static_cast<UINT>(m_height);
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.SampleDesc.Quality = 0;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.BindFlags = 0;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    td.MiscFlags = 0;
+    DXGI_OUTDUPL_DESC duplDesc{};
+    m_duplication->GetDesc(&duplDesc);
+    m_rotation = duplDesc.Rotation;
+    updateOutputMetrics(output.Get(), &duplDesc);
 
-    hr = m_device->CreateTexture2D(&td, nullptr, &m_staging);
-    if (FAILED(hr)) {
-        if (error) *error = hresultToString("CreateTexture2D(staging)", hr);
+    int rawW = 0;
+    int rawH = 0;
+    if (duplDesc.ModeDesc.Width && duplDesc.ModeDesc.Height) {
+        rawW = static_cast<int>(duplDesc.ModeDesc.Width);
+        rawH = static_cast<int>(duplDesc.ModeDesc.Height);
+    } else {
+        rawW = m_width;
+        rawH = m_height;
+    }
+    if ((m_rotation == DXGI_MODE_ROTATION_ROTATE90 ||
+         m_rotation == DXGI_MODE_ROTATION_ROTATE270) &&
+        rawW == m_width && rawH == m_height && rawW != rawH) {
+        // Rotated outputs are duplicated from an unrotated texture.
+        std::swap(rawW, rawH);
+    }
+
+    if (!ensureStagingTexture(rawW, rawH, DXGI_FORMAT_B8G8R8A8_UNORM, error)) {
         releaseDuplication();
         return false;
     }
@@ -215,6 +238,66 @@ bool DxgiCapture::createStagingTexture(std::string* error) {
     m_hasPointerShape = false;
     m_pointerPosValid = false;
     m_pointerVisible = false;
+    return true;
+}
+
+void DxgiCapture::updateOutputMetrics(IDXGIOutput* output, const DXGI_OUTDUPL_DESC* duplDesc) {
+    if (output) {
+        DXGI_OUTPUT_DESC desc{};
+        if (SUCCEEDED(output->GetDesc(&desc))) {
+            RECT r = desc.DesktopCoordinates;
+            const int w = r.right - r.left;
+            const int h = r.bottom - r.top;
+            if (w > 0 && h > 0) {
+                m_rect = r;
+                m_width = w;
+                m_height = h;
+            }
+        }
+    }
+    if (!duplDesc) return;
+    (void)duplDesc;
+}
+
+bool DxgiCapture::ensureStagingTexture(int width, int height, DXGI_FORMAT format,
+                                       std::string* error) {
+    if (width <= 0 || height <= 0) {
+        if (error) *error = "invalid staging texture dimensions";
+        return false;
+    }
+    if (m_staging) {
+        D3D11_TEXTURE2D_DESC current{};
+        m_staging->GetDesc(&current);
+        if (current.Width == static_cast<UINT>(width) &&
+            current.Height == static_cast<UINT>(height) && current.Format == format) {
+            m_sourceWidth = width;
+            m_sourceHeight = height;
+            return true;
+        }
+        m_staging.Reset();
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(width);
+    td.Height = static_cast<UINT>(height);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    td.SampleDesc.Quality = 0;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+
+    HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &m_staging);
+    if (FAILED(hr)) {
+        if (error) *error = hresultToString("CreateTexture2D(staging)", hr);
+        return false;
+    }
+    m_sourceWidth = width;
+    m_sourceHeight = height;
+    m_stagingFormat = format;
     return true;
 }
 
@@ -319,6 +402,24 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
         return CaptureResult::Error;
     }
 
+    D3D11_TEXTURE2D_DESC texDesc{};
+    desktopTexture->GetDesc(&texDesc);
+    if (!m_staging || texDesc.Width != static_cast<UINT>(m_sourceWidth) ||
+        texDesc.Height != static_cast<UINT>(m_sourceHeight) ||
+        texDesc.Format != m_stagingFormat) {
+        std::string stErr;
+        if (!ensureStagingTexture(static_cast<int>(texDesc.Width),
+                                  static_cast<int>(texDesc.Height), texDesc.Format, &stErr)) {
+            releaseFrameGuard();
+            if (error) *error = stErr;
+            return CaptureResult::Error;
+        }
+        m_stagingFormat = texDesc.Format;
+    } else {
+        m_sourceWidth = static_cast<int>(texDesc.Width);
+        m_sourceHeight = static_cast<int>(texDesc.Height);
+    }
+
     m_context->CopyResource(m_staging.Get(), desktopTexture.Get());
     releaseFrameGuard();
 
@@ -329,34 +430,107 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
         return CaptureResult::Error;
     }
 
-    const int width = m_width;
-    const int height = m_height;
-    const size_t rowBytes = static_cast<size_t>(width) * 4;
-    const size_t needed = rowBytes * static_cast<size_t>(height);
+    const int srcW = m_sourceWidth;
+    const int srcH = m_sourceHeight;
+    if ((m_rotation == DXGI_MODE_ROTATION_ROTATE90 ||
+         m_rotation == DXGI_MODE_ROTATION_ROTATE270) &&
+        srcW != srcH && m_width == srcW && m_height == srcH) {
+        // Some drivers report DesktopCoordinates in unrotated space.
+        std::swap(m_width, m_height);
+    }
+    const int outW = m_width;
+    const int outH = m_height;
+    const size_t rowBytes = static_cast<size_t>(outW) * 4;
+    const size_t needed = rowBytes * static_cast<size_t>(outH);
     if (m_frame.size() != needed) {
         m_frame.resize(needed);
     }
 
     const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
-    if (mapped.RowPitch == rowBytes) {
-        std::memcpy(m_frame.data(), src, needed);
+    const size_t srcPitch = mapped.RowPitch;
+    const DXGI_MODE_ROTATION rot = m_rotation;
+    uint32_t* dst = reinterpret_cast<uint32_t*>(m_frame.data());
+
+    if ((rot == DXGI_MODE_ROTATION_ROTATE90 || rot == DXGI_MODE_ROTATION_ROTATE270) &&
+        outW == srcH && outH == srcW) {
+        constexpr int kTile = 32;
+        if (rot == DXGI_MODE_ROTATION_ROTATE90) {
+            // dstX = srcH - 1 - srcY; dstY = srcX
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint8_t* srcRow =
+                            src + static_cast<size_t>(sy) * srcPitch + static_cast<size_t>(sx0) * 4;
+                        const int dstX = srcH - 1 - sy;
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            const uint32_t px = *reinterpret_cast<const uint32_t*>(
+                                srcRow + static_cast<size_t>(sx - sx0) * 4);
+                            dst[static_cast<size_t>(sx) * outW + dstX] = px;
+                        }
+                    }
+                }
+            }
+        } else {
+            // ROTATE270: dstX = srcY; dstY = srcW - 1 - srcX
+            for (int sy0 = 0; sy0 < srcH; sy0 += kTile) {
+                const int syEnd = std::min(sy0 + kTile, srcH);
+                for (int sx0 = 0; sx0 < srcW; sx0 += kTile) {
+                    const int sxEnd = std::min(sx0 + kTile, srcW);
+                    for (int sy = sy0; sy < syEnd; ++sy) {
+                        const uint8_t* srcRow =
+                            src + static_cast<size_t>(sy) * srcPitch + static_cast<size_t>(sx0) * 4;
+                        const size_t dstX = static_cast<size_t>(sy);
+                        for (int sx = sx0; sx < sxEnd; ++sx) {
+                            const uint32_t px = *reinterpret_cast<const uint32_t*>(
+                                srcRow + static_cast<size_t>(sx - sx0) * 4);
+                            dst[static_cast<size_t>(srcW - 1 - sx) * outW + dstX] = px;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (rot == DXGI_MODE_ROTATION_ROTATE180 && outW == srcW && outH == srcH) {
+        for (int sy = 0; sy < srcH; ++sy) {
+            const uint8_t* srcRow = src + static_cast<size_t>(sy) * srcPitch;
+            uint32_t* dstRow = dst + static_cast<size_t>(srcH - 1 - sy) * outW;
+            for (int sx = 0; sx < srcW; ++sx) {
+                const uint32_t px =
+                    *reinterpret_cast<const uint32_t*>(srcRow + static_cast<size_t>(sx) * 4);
+                dstRow[srcW - 1 - sx] = px;
+            }
+        }
+    } else if (outW == srcW && outH == srcH) {
+        if (srcPitch == rowBytes) {
+            std::memcpy(dst, src, needed);
+        } else {
+            for (int y = 0; y < outH; ++y) {
+                std::memcpy(m_frame.data() + static_cast<size_t>(y) * rowBytes,
+                            src + static_cast<size_t>(y) * srcPitch, rowBytes);
+            }
+        }
     } else {
-        for (int y = 0; y < height; ++y) {
+        // Fallback if rotation metadata and texture dimensions disagree.
+        const int copyW = std::min(outW, srcW);
+        const int copyH = std::min(outH, srcH);
+        const size_t copyBytes = static_cast<size_t>(copyW) * 4;
+        for (int y = 0; y < copyH; ++y) {
             std::memcpy(m_frame.data() + static_cast<size_t>(y) * rowBytes,
-                        src + static_cast<size_t>(y) * mapped.RowPitch, rowBytes);
+                        src + static_cast<size_t>(y) * srcPitch, copyBytes);
         }
     }
     m_context->Unmap(m_staging.Get(), 0);
 
-    // Composite the hardware cursor so the remote user always sees the pointer.
-    compositeCursor(m_frame, width, height);
+    // Composite the hardware cursor in logical upright coordinates after rotation.
+    compositeCursor(m_frame, outW, outH);
 
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
 
     out.data = m_frame.data();
-    out.width = width;
-    out.height = height;
+    out.width = outW;
+    out.height = outH;
     out.stride = static_cast<int>(rowBytes);
     out.qpc = qpc.QuadPart;
     ++m_frameCount;

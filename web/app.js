@@ -35,7 +35,10 @@ const els = {
   hudKbps: $('hudKbps'),
   hudEncoder: $('hudEncoder'),
   hudMode: $('hudMode'),
+  hudMonitorK: $('hudMonitorK'),
+  hudMonitor: $('hudMonitor'),
   btnMode: $('btnMode'),
+  btnMonitor: $('btnMonitor'),
   btnKeyframe: $('btnKeyframe'),
   btnFullscreen: $('btnFullscreen'),
   btnLiveKeyboard: $('btnLiveKeyboard'),
@@ -94,6 +97,8 @@ const state = {
   iceServers: [],
   configLoaded: false,
   media: { w: 0, h: 0 },
+  monitor: null,
+  monitors: [],
 
   touchMode: TOUCH_DEVICE ? 'trackpad' : 'direct',
   stickyMods: new Set(),
@@ -433,6 +438,8 @@ function connectToHost(host) {
     host.screen && host.screen.width && host.screen.height
       ? { w: host.screen.width, h: host.screen.height }
       : { w: 0, h: 0 };
+  state.monitor = null;
+  state.monitors = [];
   state.inSession = true;
   state.rtt = null;
   state.fps = 0;
@@ -541,6 +548,8 @@ function endSession(reason, notifyServer = true) {
   state.codecName = '';
   state.pairInfo = null;
   state.statsPrev = null;
+  state.monitor = null;
+  state.monitors = [];
 
   els.remoteVideo.srcObject = null;
   els.stage.classList.add('hidden');
@@ -731,9 +740,7 @@ function handleControlMessage(data) {
       break;
 
     case 'meta':
-      if (msg.w > 0 && msg.h > 0) {
-        state.media = { w: msg.w, h: msg.h };
-      }
+      handleMeta(msg);
       break;
 
     case 'clip':
@@ -743,6 +750,47 @@ function handleControlMessage(data) {
     default:
       break;
   }
+}
+
+function handleMeta(msg) {
+  if (
+    typeof msg.w === 'number' &&
+    msg.w > 0 &&
+    typeof msg.h === 'number' &&
+    msg.h > 0
+  ) {
+    state.media = { w: msg.w, h: msg.h };
+  }
+
+  if (Array.isArray(msg.monitors)) {
+    const list = [];
+    for (const raw of msg.monitors) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = Number(raw.id);
+      if (!Number.isFinite(id)) continue;
+      list.push({
+        id,
+        w: Number(raw.w) > 0 ? Number(raw.w) : 0,
+        h: Number(raw.h) > 0 ? Number(raw.h) : 0,
+        primary: Boolean(raw.primary),
+      });
+    }
+    state.monitors = list;
+  }
+
+  if (msg.monitor != null && Number.isFinite(Number(msg.monitor))) {
+    state.monitor = Number(msg.monitor);
+  }
+
+  if (state.monitors.length > 0) {
+    const known = state.monitors.some((m) => m.id === state.monitor);
+    if (!known) {
+      const primary = state.monitors.find((m) => m.primary);
+      state.monitor = primary ? primary.id : state.monitors[0].id;
+    }
+  }
+
+  updateHud();
 }
 
 /* =========================================================================
@@ -882,6 +930,68 @@ function classifyRoute() {
   return `${lt || '?'} → ${rt || '?'}`;
 }
 
+function activeMonitorIndex() {
+  const monitors = state.monitors;
+  if (!Array.isArray(monitors) || !monitors.length) return -1;
+  let idx = monitors.findIndex((m) => m.id === state.monitor);
+  if (idx < 0) idx = monitors.findIndex((m) => m.primary);
+  return idx < 0 ? 0 : idx;
+}
+
+function updateMonitorHud() {
+  const monitors = state.monitors;
+  const multiple = Array.isArray(monitors) && monitors.length > 1;
+  if (els.btnMonitor) {
+    els.btnMonitor.classList.toggle('hidden', !multiple);
+    if (multiple) {
+      const idx = activeMonitorIndex();
+      els.btnMonitor.textContent = `Screen ${idx + 1}/${monitors.length}`;
+      els.btnMonitor.title = 'Switch to next monitor';
+      els.btnMonitor.disabled = !state.inSession;
+    }
+  }
+  if (els.hudMonitorK) els.hudMonitorK.classList.toggle('hidden', !multiple);
+  if (els.hudMonitor) {
+    els.hudMonitor.classList.toggle('hidden', !multiple);
+    if (multiple) {
+      const idx = activeMonitorIndex();
+      const m = monitors[idx];
+      const dims = m && m.w && m.h ? ` · ${m.w}×${m.h}` : '';
+      els.hudMonitor.textContent = `${idx + 1}/${monitors.length}${dims}`;
+    }
+  }
+}
+
+function switchToNextMonitor() {
+  if (!state.inSession) return;
+  const monitors = state.monitors;
+  if (!Array.isArray(monitors) || monitors.length <= 1) return;
+  const currentIdx = activeMonitorIndex();
+  const nextIdx = (currentIdx + 1) % monitors.length;
+  const next = monitors[nextIdx];
+  if (!next) return;
+  if (!sendControl({ t: 'mon', id: next.id })) {
+    showToast('Not connected to host', 'error');
+    return;
+  }
+  state.monitor = next.id;
+  updateHud();
+  const dims = next.w && next.h ? ` (${next.w}×${next.h})` : '';
+  showToast(`Switching to Screen ${nextIdx + 1}${dims}…`, '', 2400);
+  setTimeout(() => {
+    if (state.inSession) sendControl({ t: 'kf' });
+  }, 600);
+}
+
+function onRemoteVideoResize() {
+  const vw = els.remoteVideo.videoWidth;
+  const vh = els.remoteVideo.videoHeight;
+  if (vw > 0 && vh > 0) {
+    state.media = { w: vw, h: vh };
+  }
+  updateHud();
+}
+
 function updateHud() {
   els.hudIce.textContent = classifyRoute();
   els.hudRtt.textContent =
@@ -895,6 +1005,7 @@ function updateHud() {
   const modeLabel = state.touchMode === 'trackpad' ? 'Trackpad' : 'Direct';
   els.hudMode.textContent = modeLabel;
   els.btnMode.textContent = `Mode: ${modeLabel}`;
+  updateMonitorHud();
 }
 
 async function collectStats() {
@@ -1993,6 +2104,9 @@ function wireEvents() {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
 
+  els.remoteVideo.addEventListener('resize', onRemoteVideoResize);
+  els.remoteVideo.addEventListener('loadedmetadata', onRemoteVideoResize);
+
   window.addEventListener('blur', () => {
     if (state.inSession) {
       sendControl({ t: 'reset' });
@@ -2021,6 +2135,11 @@ function wireEvents() {
       state.touchMode === 'trackpad' ? 'Trackpad mode' : 'Direct touch mode'
     );
     els.btnMode.blur();
+  });
+  els.btnMonitor.addEventListener('click', () => {
+    switchToNextMonitor();
+    if (state.liveKeyboard) keepLiveKeyboardFocus();
+    else els.btnMonitor.blur();
   });
   els.btnKeyframe.addEventListener('click', () => {
     if (sendControl({ t: 'kf' })) showToast('Keyframe requested', 'ok', 1200);

@@ -192,6 +192,13 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .hud-btn.danger { color: #fecaca; border-color: rgba(248, 113, 113, 0.4); }
 .hud-btn.danger:hover { background: rgba(248, 113, 113, 0.18); border-color: var(--danger); }
 .hud-btn.active { border-color: var(--accent); color: var(--accent); }
+.hud-btn.screen {
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--accent);
+  font-weight: 600;
+  padding: 6px 11px;
+}
+.hud-btn.screen:hover { background: rgba(56, 189, 248, 0.14); }
 
 /* ---------- Clipboard banner ---------- */
 

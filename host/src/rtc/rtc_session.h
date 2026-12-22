@@ -11,6 +11,13 @@
 
 #include <rtc/rtc.hpp>
 
+struct MonitorMeta {
+    int id = 0;
+    int w = 0;
+    int h = 0;
+    bool primary = false;
+};
+
 // Owns one client's libdatachannel PeerConnection, sendonly H.264 video track,
 // and the "mouse-move" / "control" DataChannels.
 class RtcSession {
@@ -34,6 +41,7 @@ public:
         std::function<void(const std::string& text)> onClipboard;
         // Returns the JSON pong payload for a ping timestamp.
         std::function<std::string(uint64_t ts)> onPing;
+        std::function<void(int monitorId)> onSwitchMonitor;
     };
 
     RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks);
@@ -56,8 +64,8 @@ public:
     bool sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k);
     // Sends {"t":"clip","text":...} on the control channel.
     bool sendClipboard(const std::string& text);
-    // Stores the screen size and sends {"t":"meta","w":..,"h":..} when control is open.
-    void setMeta(int width, int height);
+    // Stores the screen/monitor metadata and sends {"t":"meta",...} when control is open.
+    void setMeta(int width, int height, int monitorId, const std::vector<MonitorMeta>& monitors);
 
     void close();
 
@@ -80,6 +88,8 @@ private:
     std::mutex m_metaMutex;
     int m_metaW = 0;
     int m_metaH = 0;
+    int m_metaMonitor = 0;
+    std::vector<MonitorMeta> m_metaMonitors;
 
     std::atomic<bool> m_videoOpen{false};
     std::atomic<bool> m_controlOpen{false};

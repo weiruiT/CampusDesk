@@ -183,8 +183,11 @@ Created by Host with `ordered = true`.
 - Stats / RTT Ping-Pong:
   Client -> Host: `{"t":"ping","ts":1700000000000}`
   Host -> Client: `{"t":"pong","ts":1700000000000,"fps":30,"kbps":4200,"encoder":"Intel QSV"}`
-- Screen resolution metadata (Host -> Client, sent on connect and on resolution change):
-  `{"t":"meta","w":1920,"h":1080}`
+- Screen resolution & monitor metadata (Host -> Client, sent on connect and on resolution/monitor change):
+  `{"t":"meta","w":1920,"h":1080,"monitor":0,"monitors":[{"id":0,"w":1920,"h":1080,"primary":true},{"id":1,"w":1080,"h":1920,"primary":false}]}`
+- Switch active monitor (Client -> Host):
+  `{"t":"mon","id":1}`
+  Host re-initializes DXGI capture on monitor `id`, updates WinInput monitor rect, re-initializes the H.264 encoder for the new dimensions, forces an immediate IDR keyframe, and broadcasts the updated `meta`.
 
 ---
 

@@ -146,6 +146,7 @@ target_link_libraries(campusdesk_host PRIVATE
     evr
     strmiids
     ws2_32
+    shell32
     user32
     ole32
     bcrypt

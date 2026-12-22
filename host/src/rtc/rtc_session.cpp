@@ -51,6 +51,10 @@ uint64_t getU64(const nlohmann::json& j, const char* key, uint64_t def) {
     return def;
 }
 
+std::string dumpJson(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 constexpr const char* kH264Fmtp =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 
@@ -312,14 +316,17 @@ bool RtcSession::sendClipboard(const std::string& text) {
     nlohmann::json j;
     j["t"] = "clip";
     j["text"] = text;
-    return sendControlJson(j.dump());
+    return sendControlJson(dumpJson(j));
 }
 
-void RtcSession::setMeta(int width, int height) {
+void RtcSession::setMeta(int width, int height, int monitorId,
+                         const std::vector<MonitorMeta>& monitors) {
     {
         std::lock_guard<std::mutex> lk(m_metaMutex);
         m_metaW = width;
         m_metaH = height;
+        m_metaMonitor = monitorId;
+        m_metaMonitors = monitors;
     }
     sendMetaIfReady();
 }
@@ -327,17 +334,27 @@ void RtcSession::setMeta(int width, int height) {
 void RtcSession::sendMetaIfReady() {
     int w = 0;
     int h = 0;
+    int monitor = 0;
+    std::vector<MonitorMeta> monitors;
     {
         std::lock_guard<std::mutex> lk(m_metaMutex);
         w = m_metaW;
         h = m_metaH;
+        monitor = m_metaMonitor;
+        monitors = m_metaMonitors;
     }
     if (w <= 0 || h <= 0) return;
     nlohmann::json j;
     j["t"] = "meta";
     j["w"] = w;
     j["h"] = h;
-    sendControlJson(j.dump());
+    j["monitor"] = monitor;
+    j["monitors"] = nlohmann::json::array();
+    for (const auto& m : monitors) {
+        j["monitors"].push_back(
+            {{"id", m.id}, {"w", m.w}, {"h", m.h}, {"primary", m.primary}});
+    }
+    sendControlJson(dumpJson(j));
 }
 
 void RtcSession::handleMessage(const std::string& text) {
@@ -405,6 +422,11 @@ void RtcSession::handleMessage(const std::string& text) {
     } else if (t == "kf") {
         if (m_callbacks.onKeyframeRequest) {
             m_callbacks.onKeyframeRequest();
+        }
+    } else if (t == "mon") {
+        const int id = getInt(j, "id", -1);
+        if (id >= 0 && m_callbacks.onSwitchMonitor) {
+            m_callbacks.onSwitchMonitor(id);
         }
     } else if (t == "ping") {
         const uint64_t ts = getU64(j, "ts", 0);

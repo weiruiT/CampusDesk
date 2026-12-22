@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <objbase.h>
 
 #include <algorithm>
@@ -92,6 +93,27 @@ std::wstring getComputerNameW() {
     return L"Windows Host";
 }
 
+// Retrieves the command line as UTF-16 and converts it to UTF-8 so non-ASCII
+// arguments (e.g. Chinese --name values) survive regardless of console codepage.
+void getUtf8Args(int argc, char** argv, std::vector<std::string>& out) {
+    out.clear();
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        out.reserve(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            out.push_back(wideToUtf8(std::wstring(wargv[i])));
+        }
+        LocalFree(wargv);
+        return;
+    }
+    if (wargv) LocalFree(wargv);
+    out.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        out.emplace_back(argv[i] ? argv[i] : "");
+    }
+}
+
 std::string sanitizeHostId(const std::string& input) {
     std::string out;
     out.reserve(input.size());
@@ -110,6 +132,10 @@ std::string sanitizeHostId(const std::string& input) {
     while (!out.empty() && (out.front() == '-' || out.front() == '.')) out.erase(out.begin());
     if (out.empty()) out = "host";
     return out;
+}
+
+std::string safeDump(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string trim(const std::string& s) {
@@ -251,6 +277,36 @@ std::vector<int> parseAnnexBNalTypes(const std::vector<uint8_t>& data) {
     return types;
 }
 
+int findSpsProfileIdc(const std::vector<uint8_t>& data) {
+    size_t i = 0;
+    while (i + 4 < data.size()) {
+        size_t sc = std::string::npos;
+        size_t scLen = 0;
+        for (; i + 3 <= data.size(); ++i) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (i + 4 <= data.size() && data[i + 2] == 0 && data[i + 3] == 1) {
+                    sc = i;
+                    scLen = 4;
+                    break;
+                }
+                if (data[i + 2] == 1) {
+                    sc = i;
+                    scLen = 3;
+                    break;
+                }
+            }
+        }
+        if (sc == std::string::npos) break;
+        const size_t pos = sc + scLen;
+        if (pos >= data.size()) break;
+        if ((data[pos] & 0x1F) == 7 && pos + 1 < data.size()) {
+            return data[pos + 1];
+        }
+        i = pos + 1;
+    }
+    return -1;
+}
+
 int runSelfTest(const Options& opt) {
     std::printf("[self-test] CampusDesk host offline diagnostics (1.5s)\n");
     std::fflush(stdout);
@@ -285,8 +341,25 @@ int runSelfTest(const Options& opt) {
         return 1;
     }
     const MonitorInfo& mon = monitors[static_cast<size_t>(opt.monitor)];
-    std::printf("[self-test] capture: DXGI Desktop Duplication on monitor %d (adapter=\"%s\") %dx%d\n",
-                opt.monitor, wideToUtf8(mon.adapterName).c_str(), capture.width(), capture.height());
+    std::printf(
+        "[self-test] capture: DXGI Desktop Duplication on monitor %d (adapter=\"%s\") logical=%dx%d "
+        "rotation=%s raw_texture=%dx%d\n",
+        opt.monitor, wideToUtf8(mon.adapterName).c_str(), capture.width(), capture.height(),
+        DxgiCapture::rotationName(capture.rotation()), capture.sourceWidth(), capture.sourceHeight());
+
+    // Print / validate UTF-8 host name serialization (e.g. Chinese --name).
+    std::printf("[self-test] host name: \"%s\" hostId=%s\n", opt.hostName.c_str(),
+                opt.hostId.c_str());
+    {
+        nlohmann::json probe;
+        probe["type"] = "register";
+        probe["role"] = "host";
+        probe["hostId"] = opt.hostId;
+        probe["hostName"] = opt.hostName;
+        probe["screen"] = {{"width", capture.width()}, {"height", capture.height()}};
+        std::printf("[self-test] register JSON (safe dump): %s\n", safeDump(probe).c_str());
+    }
+    std::fflush(stdout);
 
     MfEncoder encoder;
     MfEncoder::Config cfg;
@@ -385,6 +458,11 @@ int runSelfTest(const Options& opt) {
     bool attemptForced = false;
     bool initialKeyframeRequested = false;
     bool fatalError = false;
+    int spsProfileIdc = -1;
+    uint64_t lastNonBlackPixels = 0;
+    uint64_t lastTotalPixels = 0;
+    double lastMeanBrightness = 0.0;
+    bool haveFrameStats = false;
     auto lastEncode = start;
     bool haveLastEncode = false;
     const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
@@ -406,6 +484,31 @@ int runSelfTest(const Options& opt) {
 
         if (res == CaptureResult::Frame) {
             ++capturedFrames;
+            {
+                const uint64_t totalPixels =
+                    static_cast<uint64_t>(view.width) * static_cast<uint64_t>(view.height);
+                uint64_t nonBlack = 0;
+                uint64_t brightnessSum = 0;
+                for (int y = 0; y < view.height; ++y) {
+                    const uint8_t* row =
+                        view.data + static_cast<size_t>(y) * static_cast<size_t>(view.stride);
+                    for (int x = 0; x < view.width; ++x) {
+                        const uint8_t b = row[0];
+                        const uint8_t g = row[1];
+                        const uint8_t r = row[2];
+                        if ((b | g | r) != 0) ++nonBlack;
+                        brightnessSum += static_cast<uint64_t>(r + g + b);
+                        row += 4;
+                    }
+                }
+                lastNonBlackPixels = nonBlack;
+                lastTotalPixels = totalPixels;
+                lastMeanBrightness =
+                    totalPixels > 0
+                        ? static_cast<double>(brightnessSum) / (3.0 * static_cast<double>(totalPixels))
+                        : 0.0;
+                haveFrameStats = true;
+            }
             if (restorePending) {
                 input.moveRelative(-3, -3);
                 restorePending = false;
@@ -484,6 +587,10 @@ int runSelfTest(const Options& opt) {
 
         if (out.keyframe) {
             ++keyframeCount;
+            if (spsProfileIdc < 0) {
+                const int idc = findSpsProfileIdc(out.data);
+                if (idc >= 0) spsProfileIdc = idc;
+            }
             const bool spsPpsFirst =
                 nalTypes.size() >= 3 && nalTypes[0] == 7 && nalTypes[1] == 8 && hasSps && hasPps &&
                 hasIdr;
@@ -536,20 +643,55 @@ int runSelfTest(const Options& opt) {
     std::printf("[self-test] keyframe SPS/PPS/IDR: %s%s%s\n",
                 allKeyframesValid && firstKeyframeValid ? "OK" : "FAIL",
                 firstKeyframeInfo.empty() ? "" : " - ", firstKeyframeInfo.c_str());
+    std::printf("[self-test] SPS profile_idc=0x%02X (%s): %s\n", spsProfileIdc & 0xFF,
+                spsProfileIdc == 0x42 ? "Baseline" : (spsProfileIdc == 0x4D ? "Main" : "Other"),
+                spsProfileIdc == 0x42 ? "OK" : "FAIL");
+    if (haveFrameStats) {
+        const double pct = lastTotalPixels > 0
+                               ? 100.0 * static_cast<double>(lastNonBlackPixels) /
+                                     static_cast<double>(lastTotalPixels)
+                               : 0.0;
+    std::printf(
+        "[self-test] captured frame pixels: non-black=%llu/%llu (%.1f%%) mean_brightness=%.2f\n",
+        static_cast<unsigned long long>(lastNonBlackPixels),
+        static_cast<unsigned long long>(lastTotalPixels), pct, lastMeanBrightness);
+    std::printf(
+        "[self-test] capture geometry: logical=%dx%d rotation=%s raw_texture=%dx%d\n",
+        capture.width(), capture.height(), DxgiCapture::rotationName(capture.rotation()),
+        capture.sourceWidth(), capture.sourceHeight());
+    }
     if (forcedKeyframeTested) {
         std::printf("[self-test] forced keyframe (CODECAPI_AVEncVideoForceKeyFrame): %s\n",
                     forcedKeyframeValid ? "OK" : "FAIL");
     }
 
+    const bool profileValid = (spsProfileIdc == 0x42);
+    const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
-                      firstKeyframeValid && keymapOk;
+                      firstKeyframeValid && keymapOk && profileValid && pixelsValid;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
     encoder.shutdown();
     capture.shutdown();
     return pass ? 0 : 1;
+}
+
+std::vector<MonitorMeta> buildMonitorMetas() {
+    const auto infos = DxgiCapture::enumerateMonitors();
+    std::vector<MonitorMeta> result;
+    result.reserve(infos.size());
+    bool anyPrimary = false;
+    for (size_t i = 0; i < infos.size(); ++i) {
+        const MonitorInfo& m = infos[i];
+        const bool primary = m.rect.left <= 0 && 0 < m.rect.right && m.rect.top <= 0 &&
+                             0 < m.rect.bottom;
+        if (primary) anyPrimary = true;
+        result.push_back({static_cast<int>(i), m.width, m.height, primary});
+    }
+    if (!anyPrimary && !result.empty()) result[0].primary = true;
+    return result;
 }
 
 struct WsEvent {
@@ -566,8 +708,15 @@ int main(int argc, char** argv) {
     SetConsoleCP(CP_UTF8);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
+    std::vector<std::string> utf8Args;
+    getUtf8Args(argc, argv, utf8Args);
+    std::vector<char*> utf8Argv;
+    utf8Argv.reserve(utf8Args.size() + 1);
+    for (auto& a : utf8Args) utf8Argv.push_back(a.data());
+    utf8Argv.push_back(nullptr);
+
     Options opt;
-    if (!parseArgs(argc, argv, opt)) {
+    if (!parseArgs(static_cast<int>(utf8Args.size()), utf8Argv.data(), opt)) {
         return 2;
     }
 
@@ -601,7 +750,7 @@ int main(int argc, char** argv) {
 
     auto queueSignal = [&](const nlohmann::json& j) {
         std::lock_guard<std::mutex> lock(signalMutex);
-        signalQueue.push_back(j.dump());
+        signalQueue.push_back(safeDump(j));
     };
 
     // Capture / encoder / input are declared before sessions so sessions are
@@ -613,7 +762,9 @@ int main(int argc, char** argv) {
         if (coInit) CoUninitialize();
         return 1;
     }
-    logLine("capture ready: monitor %d %dx%d", opt.monitor, capture.width(), capture.height());
+    logLine("capture ready: monitor %d logical=%dx%d rotation=%s raw=%dx%d", opt.monitor,
+            capture.width(), capture.height(), DxgiCapture::rotationName(capture.rotation()),
+            capture.sourceWidth(), capture.sourceHeight());
 
     MfEncoder encoder;
     MfEncoder::Config encCfg;
@@ -644,6 +795,8 @@ int main(int argc, char** argv) {
     if (qpcFreq.QuadPart <= 0) qpcFreq.QuadPart = 1;
 
     std::map<std::string, std::shared_ptr<RtcSession>> sessions;
+    int activeMonitor = opt.monitor;
+    std::atomic<int> requestedMonitor{-1};
 
     // Builds callbacks for a new client session.
     auto buildCallbacks = [&](const std::string& clientId) {
@@ -704,7 +857,10 @@ int main(int argc, char** argv) {
             j["fps"] = statFps.load();
             j["kbps"] = statKbps.load();
             j["encoder"] = label;
-            return j.dump();
+            return safeDump(j);
+        };
+        cb.onSwitchMonitor = [&requestedMonitor](int monitorId) {
+            requestedMonitor.store(monitorId);
         };
         return cb;
     };
@@ -794,7 +950,8 @@ int main(int argc, char** argv) {
             }
             auto session = std::make_shared<RtcSession>(clientId, opt.stun,
                                                         buildCallbacks(clientId));
-            session->setMeta(capture.width(), capture.height());
+            session->setMeta(capture.width(), capture.height(), activeMonitor,
+                             buildMonitorMetas());
             sessions[clientId] = session;
             logLine("signaling: client %s connecting, creating offer", clientId.c_str());
             if (!session->start()) {
@@ -1053,6 +1210,86 @@ int main(int argc, char** argv) {
         purgeClosedSessions();
         checkResync();
 
+        // Live monitor switch requested by a client over the control DataChannel.
+        {
+            const int req = requestedMonitor.exchange(-1);
+            if (req >= 0 && req != activeMonitor) {
+                const int prevMonitor = activeMonitor;
+                const int prevW = capture.width();
+                const int prevH = capture.height();
+                std::string swErr;
+                if (!capture.init(req, &swErr)) {
+                    logLine("monitor switch to %d failed: %s; restoring monitor %d", req,
+                            swErr.c_str(), prevMonitor);
+                    std::string restErr;
+                    if (capture.init(prevMonitor, &restErr)) {
+                        input.setMonitorRect(capture.monitorRect());
+                    } else {
+                        logLine("failed to restore monitor %d: %s", prevMonitor,
+                                restErr.c_str());
+                    }
+                } else {
+                    input.setMonitorRect(capture.monitorRect());
+                    MfEncoder::Config newCfg;
+                    newCfg.width = capture.width();
+                    newCfg.height = capture.height();
+                    newCfg.fps = opt.fps;
+                    newCfg.bitrateKbps = opt.bitrate;
+                    std::string encErr;
+                    if (!encoder.init(newCfg, &encErr)) {
+                        logLine("monitor switch encoder init failed: %s; restoring monitor %d",
+                                encErr.c_str(), prevMonitor);
+                        std::string restErr;
+                        if (capture.init(prevMonitor, &restErr)) {
+                            input.setMonitorRect(capture.monitorRect());
+                            MfEncoder::Config prevCfg;
+                            prevCfg.width = prevW;
+                            prevCfg.height = prevH;
+                            prevCfg.fps = opt.fps;
+                            prevCfg.bitrateKbps = opt.bitrate;
+                            std::string encRestErr;
+                            if (!encoder.init(prevCfg, &encRestErr)) {
+                                logLine("failed to restore encoder: %s", encRestErr.c_str());
+                            }
+                        } else {
+                            logLine("failed to restore monitor %d: %s", prevMonitor,
+                                    restErr.c_str());
+                        }
+                    } else {
+                        activeMonitor = req;
+                        {
+                            std::lock_guard<std::mutex> lk(encoderInfoMutex);
+                            encoderLabel = encoder.encoderName();
+                        }
+                        cachedFrame.clear();
+                        cachedW = 0;
+                        cachedH = 0;
+                        cachedStride = 0;
+                        haveCachedFrame = false;
+                        haveDeadline = false;
+                        keyframeNeeded.store(true);
+                        {
+                            std::lock_guard<std::mutex> lk(resyncMutex);
+                            resyncPending = true;
+                            resyncAt = Clock::now() + std::chrono::milliseconds(500);
+                        }
+                        const auto metas = buildMonitorMetas();
+                        for (auto& kv : sessions) {
+                            kv.second->setMeta(capture.width(), capture.height(), activeMonitor,
+                                               metas);
+                        }
+                        logLine(
+                            "switched capture to monitor %d: logical=%dx%d rotation=%s raw=%dx%d "
+                            "encoder=%s %dx%d",
+                            activeMonitor, capture.width(), capture.height(),
+                            DxgiCapture::rotationName(capture.rotation()), capture.sourceWidth(),
+                            capture.sourceHeight(), encoder.encoderName().c_str(), encoder.width(),
+                            encoder.height());
+                    }
+                }
+            }
+        }
+
         // Bidirectional clipboard sync while any client is connected.
         if (!sessions.empty()) {
             std::string clip;
@@ -1160,8 +1397,9 @@ int main(int argc, char** argv) {
                         encoderLabel = encoder.encoderName();
                     }
                     keyframeNeeded.store(true);
+                    const auto metas = buildMonitorMetas();
                     for (auto& kv : sessions) {
-                        kv.second->setMeta(view.width, view.height);
+                        kv.second->setMeta(view.width, view.height, activeMonitor, metas);
                     }
                     logLine("encoder reinitialized: %s %dx%d", encoder.encoderName().c_str(),
                             encoder.width(), encoder.height());
