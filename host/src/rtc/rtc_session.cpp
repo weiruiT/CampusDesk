@@ -1,0 +1,440 @@
+#include "rtc/rtc_session.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <utility>
+
+#include <nlohmann/json.hpp>
+
+namespace {
+
+double getDouble(const nlohmann::json& j, const char* key, double def) {
+    if (!j.contains(key)) return def;
+    const auto& v = j[key];
+    if (v.is_number()) return v.get<double>();
+    if (v.is_boolean()) return v.get<bool>() ? 1.0 : 0.0;
+    return def;
+}
+
+int getInt(const nlohmann::json& j, const char* key, int def) {
+    if (!j.contains(key)) return def;
+    const auto& v = j[key];
+    if (v.is_number_integer()) return v.get<int>();
+    if (v.is_number_unsigned()) return static_cast<int>(v.get<unsigned int>());
+    if (v.is_number_float()) return static_cast<int>(v.get<double>());
+    if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
+    return def;
+}
+
+bool getBool(const nlohmann::json& j, const char* key, bool def) {
+    if (!j.contains(key)) return def;
+    const auto& v = j[key];
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number()) return v.get<double>() != 0.0;
+    return def;
+}
+
+uint64_t getU64(const nlohmann::json& j, const char* key, uint64_t def) {
+    if (!j.contains(key)) return def;
+    const auto& v = j[key];
+    if (v.is_number_unsigned()) return v.get<uint64_t>();
+    if (v.is_number_integer()) {
+        const int64_t s = v.get<int64_t>();
+        return s < 0 ? 0 : static_cast<uint64_t>(s);
+    }
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        return d < 0 ? 0 : static_cast<uint64_t>(d);
+    }
+    return def;
+}
+
+constexpr const char* kH264Fmtp =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+
+} // namespace
+
+RtcSession::RtcSession(std::string clientId, std::vector<std::string> iceServers,
+                       Callbacks callbacks)
+    : m_clientId(std::move(clientId)), m_iceServers(std::move(iceServers)),
+      m_callbacks(std::move(callbacks)) {}
+
+RtcSession::~RtcSession() {
+    m_closing.store(true);
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        pc = m_pc;
+    }
+    if (pc) {
+        try {
+            pc->close();
+        } catch (...) {
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        m_mouseChannel.reset();
+        m_controlChannel.reset();
+        m_videoTrack.reset();
+        m_rtpConfig.reset();
+        m_pc.reset();
+    }
+    pc.reset();
+}
+
+bool RtcSession::start() {
+    if (m_pc) return true;
+
+    try {
+        rtc::Configuration config;
+        // We add the video track and both DataChannels first, then send a single offer.
+        config.disableAutoNegotiation = true;
+        for (const auto& url : m_iceServers) {
+            if (!url.empty()) {
+                config.iceServers.emplace_back(url);
+            }
+        }
+
+        auto pc = std::make_shared<rtc::PeerConnection>(config);
+
+        pc->onStateChange([this](rtc::PeerConnection::State state) {
+            if (m_closing.load()) return;
+            if (state == rtc::PeerConnection::State::Closed ||
+                state == rtc::PeerConnection::State::Failed) {
+                m_videoOpen.store(false);
+                m_controlOpen.store(false);
+                const bool wasClosed = m_closed.exchange(true);
+                if (!wasClosed && m_callbacks.onClosed) {
+                    m_callbacks.onClosed();
+                }
+            }
+        });
+
+        pc->onLocalDescription([this](rtc::Description desc) {
+            if (m_closing.load()) return;
+            if (desc.type() == rtc::Description::Type::Offer) {
+                if (m_callbacks.onLocalOffer) {
+                    m_callbacks.onLocalOffer(std::string(desc));
+                }
+            }
+        });
+
+        pc->onLocalCandidate([this](rtc::Candidate cand) {
+            if (m_closing.load()) return;
+            if (m_callbacks.onLocalCandidate) {
+                m_callbacks.onLocalCandidate(cand.candidate(), cand.mid());
+            }
+        });
+
+        pc->onDataChannel([](std::shared_ptr<rtc::DataChannel> dc) {
+            // The host creates both DataChannels; close any unexpected client-created ones.
+            if (dc) {
+                try {
+                    dc->close();
+                } catch (...) {
+                }
+            }
+        });
+
+        // Sendonly H.264 video track, PT 96, clock 90000.
+        rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
+        media.addH264Codec(96, kH264Fmtp);
+
+        const uint32_t ssrc = static_cast<uint32_t>(std::random_device{}());
+        const std::string cname = "campusdesk-" + m_clientId;
+        media.addSSRC(ssrc, cname);
+
+        auto videoTrack = pc->addTrack(media);
+
+        auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, 96, 90000);
+        auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(
+            rtc::NalUnit::Separator::StartSequence, rtpConfig);
+        auto srReporter = std::make_shared<rtc::RtcpSrReporter>(rtpConfig);
+        packetizer->addToChain(srReporter);
+        auto nackResponder = std::make_shared<rtc::RtcpNackResponder>();
+        packetizer->addToChain(nackResponder);
+        auto pliHandler = std::make_shared<rtc::PliHandler>([this]() {
+            if (m_closing.load()) return;
+            if (m_callbacks.onKeyframeRequest) {
+                m_callbacks.onKeyframeRequest();
+            }
+        });
+        packetizer->addToChain(pliHandler);
+
+        videoTrack->setMediaHandler(packetizer);
+        videoTrack->onOpen([this]() {
+            if (m_closing.load()) return;
+            m_videoOpen.store(true);
+            if (m_callbacks.onVideoOpen) {
+                m_callbacks.onVideoOpen();
+            }
+        });
+        videoTrack->onClosed([this]() {
+            const bool wasOpen = m_videoOpen.exchange(false);
+            if (wasOpen && !m_closing.load() && m_callbacks.onVideoClosed) {
+                m_callbacks.onVideoClosed();
+            }
+        });
+        videoTrack->onError([this](std::string) {
+            m_videoOpen.store(false);
+        });
+
+        // DataChannel 1: mouse-move (unreliable, unordered).
+        rtc::DataChannelInit mouseInit;
+        mouseInit.reliability.unordered = true;
+        mouseInit.reliability.maxRetransmits = 0u;
+        auto mouseChannel = pc->createDataChannel("mouse-move", mouseInit);
+        mouseChannel->onOpen([this]() {
+            if (m_closing.load()) return;
+        });
+        mouseChannel->onError([this](std::string) {});
+        mouseChannel->onMessage([this](rtc::message_variant data) {
+            if (m_closing.load()) return;
+            if (std::holds_alternative<std::string>(data)) {
+                handleMessage(std::get<std::string>(data));
+            }
+        });
+
+        // DataChannel 2: control (reliable, ordered).
+        rtc::DataChannelInit controlInit;
+        controlInit.reliability.unordered = false;
+        auto controlChannel = pc->createDataChannel("control", controlInit);
+        controlChannel->onOpen([this]() {
+            if (m_closing.load()) return;
+            m_controlOpen.store(true);
+            sendMetaIfReady();
+        });
+        controlChannel->onClosed([this]() {
+            m_controlOpen.store(false);
+        });
+        controlChannel->onError([this](std::string) {});
+        controlChannel->onMessage([this](rtc::message_variant data) {
+            if (m_closing.load()) return;
+            if (std::holds_alternative<std::string>(data)) {
+                handleMessage(std::get<std::string>(data));
+            }
+        });
+
+        {
+            std::lock_guard<std::mutex> lk(m_channelMutex);
+            m_pc = pc;
+            m_videoTrack = videoTrack;
+            m_mouseChannel = mouseChannel;
+            m_controlChannel = controlChannel;
+            m_rtpConfig = rtpConfig;
+        }
+
+        pc->setLocalDescription(rtc::Description::Type::Offer);
+        return true;
+    } catch (const std::exception&) {
+        m_closed.store(true);
+        return false;
+    } catch (...) {
+        m_closed.store(true);
+        return false;
+    }
+}
+
+void RtcSession::setRemoteAnswer(const std::string& sdp) {
+    if (m_closing.load() || sdp.empty()) return;
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        pc = m_pc;
+    }
+    if (!pc) return;
+    try {
+        pc->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Answer));
+    } catch (const std::exception&) {
+    } catch (...) {
+    }
+}
+
+void RtcSession::addRemoteCandidate(const std::string& candidate, const std::string& mid) {
+    if (m_closing.load() || candidate.empty()) return;
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        pc = m_pc;
+    }
+    if (!pc) return;
+    try {
+        pc->addRemoteCandidate(rtc::Candidate(candidate, mid));
+    } catch (const std::exception&) {
+    } catch (...) {
+    }
+}
+
+bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k) {
+    if (!data || size == 0 || !m_videoOpen.load(std::memory_order_relaxed)) return false;
+    if (m_closing.load()) return false;
+
+    std::shared_ptr<rtc::Track> track;
+    std::shared_ptr<rtc::RtpPacketizationConfig> rtpConfig;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        track = m_videoTrack;
+        rtpConfig = m_rtpConfig;
+    }
+    if (!track || !rtpConfig || !track->isOpen()) return false;
+
+    try {
+        rtpConfig->timestamp = ts90k;
+        return track->send(reinterpret_cast<const rtc::byte*>(data), size);
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool RtcSession::sendControlJson(const std::string& payload) {
+    if (m_closing.load()) return false;
+    std::shared_ptr<rtc::DataChannel> control;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        control = m_controlChannel;
+    }
+    if (!control || !control->isOpen()) return false;
+    try {
+        return control->send(payload);
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool RtcSession::sendClipboard(const std::string& text) {
+    nlohmann::json j;
+    j["t"] = "clip";
+    j["text"] = text;
+    return sendControlJson(j.dump());
+}
+
+void RtcSession::setMeta(int width, int height) {
+    {
+        std::lock_guard<std::mutex> lk(m_metaMutex);
+        m_metaW = width;
+        m_metaH = height;
+    }
+    sendMetaIfReady();
+}
+
+void RtcSession::sendMetaIfReady() {
+    int w = 0;
+    int h = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_metaMutex);
+        w = m_metaW;
+        h = m_metaH;
+    }
+    if (w <= 0 || h <= 0) return;
+    nlohmann::json j;
+    j["t"] = "meta";
+    j["w"] = w;
+    j["h"] = h;
+    sendControlJson(j.dump());
+}
+
+void RtcSession::handleMessage(const std::string& text) {
+    auto j = nlohmann::json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+
+    const std::string t = j.value("t", std::string());
+
+    if (t == "mm") {
+        if (!j.contains("x") || !j.contains("y") || !j["x"].is_number() || !j["y"].is_number()) {
+            return;
+        }
+        if (m_callbacks.onMouseMove) {
+            m_callbacks.onMouseMove(getDouble(j, "x", 0.0), getDouble(j, "y", 0.0));
+        }
+    } else if (t == "mr") {
+        if (!j.contains("dx") || !j.contains("dy")) return;
+        if (m_callbacks.onMouseRelative) {
+            const int dx = static_cast<int>(std::lround(getDouble(j, "dx", 0.0)));
+            const int dy = static_cast<int>(std::lround(getDouble(j, "dy", 0.0)));
+            m_callbacks.onMouseRelative(dx, dy);
+        }
+    } else if (t == "mb") {
+        const int button = getInt(j, "b", -1);
+        if (button < 0 || button > 2) return;
+        const bool down = getBool(j, "d", false);
+        std::optional<double> x;
+        std::optional<double> y;
+        if (j.contains("x") && j.contains("y") && j["x"].is_number() && j["y"].is_number()) {
+            x = getDouble(j, "x", 0.0);
+            y = getDouble(j, "y", 0.0);
+        }
+        if (m_callbacks.onMouseButton) {
+            m_callbacks.onMouseButton(button, down, x, y);
+        }
+    } else if (t == "mw") {
+        const int dx = static_cast<int>(std::lround(getDouble(j, "dx", 0.0)));
+        const int dy = static_cast<int>(std::lround(getDouble(j, "dy", 0.0)));
+        if (m_callbacks.onMouseWheel) {
+            m_callbacks.onMouseWheel(dx, dy);
+        }
+    } else if (t == "kb") {
+        const std::string code = j.value("code", std::string());
+        const int vk = getInt(j, "vk", 0);
+        const bool down = getBool(j, "d", false);
+        if (m_callbacks.onKey) {
+            m_callbacks.onKey(code, vk, down);
+        }
+    } else if (t == "text") {
+        if (j.contains("s") && j["s"].is_string()) {
+            if (m_callbacks.onText) {
+                m_callbacks.onText(j["s"].get<std::string>());
+            }
+        }
+    } else if (t == "reset") {
+        if (m_callbacks.onReset) {
+            m_callbacks.onReset();
+        }
+    } else if (t == "clip") {
+        if (j.contains("text") && j["text"].is_string()) {
+            if (m_callbacks.onClipboard) {
+                m_callbacks.onClipboard(j["text"].get<std::string>());
+            }
+        }
+    } else if (t == "kf") {
+        if (m_callbacks.onKeyframeRequest) {
+            m_callbacks.onKeyframeRequest();
+        }
+    } else if (t == "ping") {
+        const uint64_t ts = getU64(j, "ts", 0);
+        if (m_callbacks.onPing) {
+            const std::string pong = m_callbacks.onPing(ts);
+            if (!pong.empty()) {
+                sendControlJson(pong);
+            }
+        }
+    }
+}
+
+void RtcSession::close() {
+    if (m_closing.exchange(true)) {
+        m_closed.store(true);
+        return;
+    }
+    m_videoOpen.store(false);
+    m_controlOpen.store(false);
+    m_closed.store(true);
+
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        pc = m_pc;
+    }
+    if (pc) {
+        try {
+            pc->close();
+        } catch (...) {
+        }
+    }
+}

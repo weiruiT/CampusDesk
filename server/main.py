@@ -1,0 +1,508 @@
+"""CampusDesk signaling & static web server."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import ipaddress
+import json
+import os
+import socket
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = BASE_DIR / "web"
+
+DEFAULT_TOKEN = "campusdesk"
+
+
+@dataclass
+class Conn:
+    ws: WebSocket
+    role: str | None = None
+    conn_id: str | None = None
+    host_name: str = ""
+    screen: dict[str, Any] = field(default_factory=dict)
+
+
+class SignalingHub:
+    def __init__(self, token: str, ice_servers: list[dict[str, Any]] | None = None):
+        self.token = token
+        self.ice_servers = ice_servers or []
+        self.hosts: dict[str, Conn] = {}
+        self.clients: dict[str, Conn] = {}
+        self.host_clients: dict[str, set[str]] = {}
+        self.client_hosts: dict[str, set[str]] = {}
+
+    # ---------- helpers ----------
+
+    def check_token(self, value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        return hmac.compare_digest(value.encode("utf-8"), self.token.encode("utf-8"))
+
+    def host_list_payload(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "hostId": hid,
+                "hostName": conn.host_name,
+                "online": True,
+                "screen": conn.screen,
+            }
+            for hid, conn in self.hosts.items()
+        ]
+
+    @staticmethod
+    async def safe_send(conn: Conn | None, payload: dict[str, Any]) -> bool:
+        if conn is None:
+            return False
+        try:
+            await conn.ws.send_json(payload)
+            return True
+        except Exception:
+            return False
+
+    async def send_error(self, ws: WebSocket, code: str, message: str) -> None:
+        try:
+            await ws.send_json({"type": "error", "code": code, "message": message})
+        except Exception:
+            pass
+
+    async def broadcast_host_list(self) -> None:
+        payload = {"type": "host_list", "hosts": self.host_list_payload()}
+        for client in list(self.clients.values()):
+            ok = await self.safe_send(client, payload)
+            if not ok:
+                # dead client; cleanup its links quietly
+                self._drop_client_links(client.conn_id)
+
+    def _drop_client_links(self, client_id: str | None) -> list[str]:
+        if not client_id:
+            return []
+        host_ids = self.client_hosts.pop(client_id, set())
+        for hid in host_ids:
+            linked = self.host_clients.get(hid)
+            if linked is not None:
+                linked.discard(client_id)
+        return list(host_ids)
+
+    def _drop_host_links(self, host_id: str) -> None:
+        client_ids = self.host_clients.pop(host_id, set())
+        for cid in client_ids:
+            linked = self.client_hosts.get(cid)
+            if linked is not None:
+                linked.discard(host_id)
+                if not linked:
+                    self.client_hosts.pop(cid, None)
+
+    # ---------- message handlers ----------
+
+    async def handle_register(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
+        if not self.check_token(msg.get("token")):
+            await self.send_error(ws, "unauthorized", "Invalid token")
+            await ws.close(code=4003)
+            return False
+
+        host_id = msg.get("hostId")
+        if not isinstance(host_id, str) or not host_id.strip():
+            await self.send_error(ws, "invalid_message", "Missing hostId")
+            return True
+
+        host_name = msg.get("hostName")
+        if not isinstance(host_name, str) or not host_name:
+            host_name = host_id
+        screen = msg.get("screen")
+        if not isinstance(screen, dict):
+            screen = {}
+
+        old = self.hosts.get(host_id)
+        if old is not None and old is not conn:
+            # Replace stale connection with the same hostId cleanly.
+            self._drop_host_links(host_id)
+            try:
+                await old.ws.close(code=4000)
+            except Exception:
+                pass
+
+        conn.role = "host"
+        conn.conn_id = host_id
+        conn.host_name = host_name
+        conn.screen = screen
+        self.hosts[host_id] = conn
+        self.host_clients.setdefault(host_id, set())
+
+        await self.safe_send(
+            conn, {"type": "registered", "role": "host", "hostId": host_id}
+        )
+        await self.broadcast_host_list()
+        return True
+
+    async def handle_auth(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
+        if not self.check_token(msg.get("token")):
+            await self.send_error(ws, "unauthorized", "Invalid token")
+            await ws.close(code=4003)
+            return False
+
+        client_id = f"c-{uuid.uuid4()}"
+        conn.role = "client"
+        conn.conn_id = client_id
+        self.clients[client_id] = conn
+        await self.safe_send(
+            conn,
+            {
+                "type": "auth_ok",
+                "clientId": client_id,
+                "hosts": self.host_list_payload(),
+            },
+        )
+        return True
+
+    async def handle_connect(self, conn: Conn, msg: dict[str, Any]) -> None:
+        host_id = msg.get("hostId")
+        host = self.hosts.get(host_id) if isinstance(host_id, str) else None
+        if host is None:
+            await self.send_error(
+                conn.ws, "host_offline", f"Host '{host_id}' is not online"
+            )
+            return
+        assert conn.conn_id is not None
+        self.host_clients.setdefault(host_id, set()).add(conn.conn_id)
+        self.client_hosts.setdefault(conn.conn_id, set()).add(host_id)
+        await self.safe_send(host, {"type": "client_connect", "clientId": conn.conn_id})
+
+    async def handle_offer(self, conn: Conn, msg: dict[str, Any]) -> None:
+        target_id = msg.get("targetId")
+        target = self.clients.get(target_id) if isinstance(target_id, str) else None
+        if target is None:
+            await self.send_error(
+                conn.ws, "invalid_message", f"Unknown targetId '{target_id}'"
+            )
+            return
+        await self.safe_send(
+            target,
+            {"type": "offer", "hostId": conn.conn_id, "sdp": msg.get("sdp")},
+        )
+
+    async def handle_answer(self, conn: Conn, msg: dict[str, Any]) -> None:
+        host_id = msg.get("hostId")
+        host = self.hosts.get(host_id) if isinstance(host_id, str) else None
+        if host is None:
+            await self.send_error(
+                conn.ws, "host_offline", f"Host '{host_id}' is not online"
+            )
+            return
+        await self.safe_send(
+            host,
+            {"type": "answer", "clientId": conn.conn_id, "sdp": msg.get("sdp")},
+        )
+
+    async def handle_ice(self, conn: Conn, msg: dict[str, Any]) -> None:
+        if conn.role == "host":
+            target = (
+                self.clients.get(msg.get("targetId"))
+                if isinstance(msg.get("targetId"), str)
+                else None
+            )
+            if target is None:
+                return
+            await self.safe_send(
+                target,
+                {
+                    "type": "ice",
+                    "hostId": conn.conn_id,
+                    "candidate": msg.get("candidate"),
+                    "mid": msg.get("mid"),
+                },
+            )
+        elif conn.role == "client":
+            host_id = msg.get("hostId")
+            host = self.hosts.get(host_id) if isinstance(host_id, str) else None
+            if host is None:
+                return
+            await self.safe_send(
+                host,
+                {
+                    "type": "ice",
+                    "clientId": conn.conn_id,
+                    "candidate": msg.get("candidate"),
+                    "mid": msg.get("mid"),
+                },
+            )
+
+    async def handle_client_disconnect(self, conn: Conn, msg: dict[str, Any]) -> None:
+        host_id = msg.get("hostId")
+        if not isinstance(host_id, str) or not conn.conn_id:
+            return
+        linked = self.client_hosts.get(conn.conn_id)
+        if linked is not None:
+            linked.discard(host_id)
+            if not linked:
+                self.client_hosts.pop(conn.conn_id, None)
+        peers = self.host_clients.get(host_id)
+        if peers is not None:
+            peers.discard(conn.conn_id)
+        host = self.hosts.get(host_id)
+        if host is not None:
+            await self.safe_send(host, {"type": "client_disconnect", "clientId": conn.conn_id})
+
+    async def cleanup(self, conn: Conn) -> None:
+        if conn.role == "host" and conn.conn_id:
+            host_id = conn.conn_id
+            if self.hosts.get(host_id) is conn:
+                del self.hosts[host_id]
+                self._drop_host_links(host_id)
+                await self.broadcast_host_list()
+        elif conn.role == "client" and conn.conn_id:
+            client_id = conn.conn_id
+            if self.clients.get(client_id) is conn:
+                del self.clients[client_id]
+            host_ids = self._drop_client_links(client_id)
+            for hid in host_ids:
+                host = self.hosts.get(hid)
+                if host is not None:
+                    await self.safe_send(
+                        host, {"type": "client_disconnect", "clientId": client_id}
+                    )
+
+
+def create_app(
+    token: str | None = None,
+    web_dir: Path | str | None = None,
+    ice_servers: list[dict[str, Any]] | None = None,
+) -> FastAPI:
+    hub = SignalingHub(
+        token=token or os.environ.get("CAMPUSDESK_TOKEN") or DEFAULT_TOKEN,
+        ice_servers=ice_servers if ice_servers is not None else [],
+    )
+
+    app = FastAPI(title="CampusDesk", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.hub = hub
+
+    @app.get("/api/health")
+    async def health() -> JSONResponse:
+        return JSONResponse({"status": "ok", "hosts": len(hub.hosts)})
+
+    @app.get("/api/config")
+    async def config() -> JSONResponse:
+        return JSONResponse({"iceServers": hub.ice_servers})
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        await ws.accept()
+        conn = Conn(ws=ws)
+        try:
+            while True:
+                try:
+                    raw = await ws.receive_text()
+                except WebSocketDisconnect:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except (json.JSONDecodeError, ValueError):
+                    await hub.send_error(ws, "invalid_message", "Malformed JSON")
+                    continue
+                if not isinstance(msg, dict):
+                    await hub.send_error(ws, "invalid_message", "Message must be an object")
+                    continue
+                mtype = msg.get("type")
+                if not isinstance(mtype, str):
+                    await hub.send_error(ws, "invalid_message", "Missing message type")
+                    continue
+
+                if mtype == "ws_ping":
+                    await hub.safe_send(conn, {"type": "ws_pong"})
+                    continue
+
+                if mtype == "register":
+                    if not await hub.handle_register(ws, conn, msg):
+                        break
+                    continue
+
+                if mtype == "auth":
+                    if not await hub.handle_auth(ws, conn, msg):
+                        break
+                    continue
+
+                if conn.role is None:
+                    await hub.send_error(
+                        ws, "unauthorized", "Authenticate before sending messages"
+                    )
+                    continue
+
+                if conn.role == "client":
+                    if mtype == "connect":
+                        await hub.handle_connect(conn, msg)
+                    elif mtype == "answer":
+                        await hub.handle_answer(conn, msg)
+                    elif mtype == "ice":
+                        await hub.handle_ice(conn, msg)
+                    elif mtype == "disconnect":
+                        await hub.handle_client_disconnect(conn, msg)
+                    else:
+                        await hub.send_error(
+                            ws, "invalid_message", f"Unsupported type '{mtype}'"
+                        )
+                else:  # host
+                    if mtype == "offer":
+                        await hub.handle_offer(conn, msg)
+                    elif mtype == "ice":
+                        await hub.handle_ice(conn, msg)
+                    elif mtype == "disconnect":
+                        # Host-side voluntary disconnect of client session
+                        target_id = msg.get("clientId") or msg.get("targetId")
+                        if isinstance(target_id, str):
+                            await hub.safe_send(
+                                hub.clients.get(target_id),
+                                {"type": "host_disconnect", "hostId": conn.conn_id},
+                            )
+                    else:
+                        await hub.send_error(
+                            ws, "invalid_message", f"Unsupported type '{mtype}'"
+                        )
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            await hub.cleanup(conn)
+
+    static_dir = Path(web_dir) if web_dir is not None else WEB_DIR
+    if static_dir.is_dir():
+        app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="web")
+    return app
+
+
+def parse_ice_servers(stun_arg: str | None) -> list[dict[str, Any]]:
+    raw = stun_arg if stun_arg is not None else os.environ.get("CAMPUSDESK_STUN", "")
+    urls = [u.strip() for u in raw.split(",") if u.strip()]
+    return [{"urls": [u]} for u in urls]
+
+
+def detect_local_addresses() -> list[tuple[str, int]]:
+    """Return (ip, family) tuples for all local non-loopback IPv4/IPv6 addresses."""
+    found: dict[str, int] = {}
+
+    def add(ip_str: str) -> None:
+        try:
+            ip = ipaddress.ip_address(ip_str.split("%")[0])
+        except ValueError:
+            return
+        if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+            return
+        found.setdefault(str(ip), ip.version)
+
+    # Hostname resolution
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            add(info[4][0])
+    except OSError:
+        pass
+
+    # Primary outbound interface address(es)
+    for family, probe in (
+        (socket.AF_INET, "192.168.0.1"),
+        (socket.AF_INET6, "2001:4860:4860::8888"),
+    ):
+        try:
+            s = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                s.connect((probe, 80))
+                add(s.getsockname()[0])
+            finally:
+                s.close()
+        except OSError:
+            pass
+
+    v4 = sorted((ip for ip, ver in found.items() if ver == 4), key=lambda s: tuple(int(p) for p in s.split(".")))
+    v6 = sorted(ip for ip, ver in found.items() if ver == 6)
+    return [(ip, 4) for ip in v4] + [(ip, 6) for ip in v6]
+
+
+def format_urls(host: str, port: int, use_ssl: bool) -> list[str]:
+    scheme = "https" if use_ssl else "http"
+    ws_scheme = "wss" if use_ssl else "ws"
+    urls = [f"{scheme}://127.0.0.1:{port}/", f"{scheme}://localhost:{port}/"]
+    for ip, version in detect_local_addresses():
+        if version == 6:
+            urls.append(f"{scheme}://[{ip}]:{port}/")
+        else:
+            urls.append(f"{scheme}://{ip}:{port}/")
+    urls.append(f"{ws_scheme}://127.0.0.1:{port}/ws")
+    return urls
+
+
+def print_banner(host: str, port: int, use_ssl: bool, hub: SignalingHub) -> None:
+    line = "=" * 62
+    print(line)
+    print(" CampusDesk Signaling & Web Server")
+    print(line)
+    print(f" Bind address : {host}:{port}")
+    print(f" Token        : {hub.token}")
+    print(f" ICE servers  : {hub.ice_servers or 'none (direct LAN host candidates)'}")
+    print("-" * 62)
+    print(" Open on another Windows PC or iPad:")
+    for ip, version in detect_local_addresses():
+        label = "IPv6" if version == 6 else "IPv4"
+        addr = f"[{ip}]" if version == 6 else ip
+        scheme = "https" if use_ssl else "http"
+        print(f"   {label}: {scheme}://{addr}:{port}/")
+    scheme = "https" if use_ssl else "http"
+    print(f"   Local : {scheme}://localhost:{port}/  {scheme}://127.0.0.1:{port}/")
+    print(f" Signaling WS : {'wss' if use_ssl else 'ws'}://<this-host>:{port}/ws")
+    print(line, flush=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CampusDesk signaling & static web server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8080, help="Port (default 8080)")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("CAMPUSDESK_TOKEN") or DEFAULT_TOKEN,
+        help="Shared auth token (default env CAMPUSDESK_TOKEN or 'campusdesk')",
+    )
+    parser.add_argument("--ssl-cert", default=None, help="TLS certificate file (PEM)")
+    parser.add_argument("--ssl-key", default=None, help="TLS private key file (PEM)")
+    parser.add_argument(
+        "--stun",
+        default=None,
+        help="Comma-separated STUN/TURN URLs (default env CAMPUSDESK_STUN)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if bool(args.ssl_cert) != bool(args.ssl_key):
+        print("Error: --ssl-cert and --ssl-key must be provided together", file=sys.stderr)
+        return 2
+
+    ice_servers = parse_ice_servers(args.stun)
+    app = create_app(token=args.token, ice_servers=ice_servers)
+
+    use_ssl = bool(args.ssl_cert and args.ssl_key)
+    print_banner(args.host, args.port, use_ssl, app.state.hub)
+
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        ssl_certfile=args.ssl_cert if use_ssl else None,
+        ssl_keyfile=args.ssl_key if use_ssl else None,
+        log_level="info",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

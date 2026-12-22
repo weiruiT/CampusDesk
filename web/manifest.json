@@ -1,0 +1,19 @@
+{
+  "name": "CampusDesk Remote Desktop",
+  "short_name": "CampusDesk",
+  "description": "Low-latency WebRTC remote desktop for campus LAN coding and office work.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,1211 @@
+#include <windows.h>
+#include <objbase.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <rtc/rtc.hpp>
+
+#include "capture/dxgi_capture.h"
+#include "encode/mf_encoder.h"
+#include "input/win_input.h"
+#include "rtc/rtc_session.h"
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+struct Options {
+    std::string server = "ws://127.0.0.1:8080/ws";
+    std::string token = "campusdesk";
+    std::string hostId;
+    std::string hostName;
+    int fps = 60;
+    int bitrate = 10000;
+    int monitor = 0;
+    std::vector<std::string> stun;
+    bool selfTest = false;
+    bool insecureTls = false;
+    std::string caCert;
+};
+
+std::atomic<bool> g_running{true};
+std::mutex g_logMutex;
+
+BOOL WINAPI ctrlHandler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT ||
+        type == CTRL_SHUTDOWN_EVENT || type == CTRL_LOGOFF_EVENT) {
+        g_running.store(false);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void logLine(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    std::printf("[host %02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                buf);
+    std::fflush(stdout);
+}
+
+std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                     nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed,
+                        nullptr, nullptr);
+    return out;
+}
+
+std::wstring getComputerNameW() {
+    wchar_t buf[256];
+    DWORD len = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    if (GetComputerNameW(buf, &len) && len > 0) {
+        return std::wstring(buf, len);
+    }
+    return L"Windows Host";
+}
+
+std::string sanitizeHostId(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (unsigned char c : input) {
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '-' || c == ' ') {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        } else {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        }
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '.')) out.pop_back();
+    while (!out.empty() && (out.front() == '-' || out.front() == '.')) out.erase(out.begin());
+    if (out.empty()) out = "host";
+    return out;
+}
+
+std::string trim(const std::string& s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
+        --b;
+    return s.substr(a, b - a);
+}
+
+void printUsage(const char* exe) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "  --server <url>     Signaling WebSocket URL (default ws://127.0.0.1:8080/ws)\n"
+        "  --token <token>    Shared auth token (default campusdesk)\n"
+        "  --host-id <id>     Host ID (default sanitized computer name)\n"
+        "  --name <name>      Display name (default computer name)\n"
+        "  --fps <n>          Target frame rate (default 60)\n"
+        "  --bitrate <kbps>   Target bitrate in kbps (default 10000)\n"
+        "  --monitor <index>  Monitor index to capture (default 0)\n"
+        "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
+        "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
+        "  --ca-cert <path>   PEM file with CA certificate to trust for wss://\n"
+        "  --self-test        Run offline capture/encoder/keymap diagnostics (1.5s)\n"
+        "  --help             Show this help\n",
+        exe);
+}
+
+bool parseArgs(int argc, char** argv, Options& opt) {
+    const std::wstring computerW = getComputerNameW();
+    const std::string computerUtf8 = wideToUtf8(computerW);
+    opt.hostName = computerUtf8.empty() ? "Windows Host" : computerUtf8;
+    opt.hostId = sanitizeHostId(opt.hostName);
+
+    auto splitStun = [&](const std::string& value) {
+        size_t start = 0;
+        while (start <= value.size()) {
+            size_t comma = value.find(',', start);
+            std::string item = trim(value.substr(
+                start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (!item.empty()) opt.stun.push_back(item);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        std::string value;
+        bool hasValue = false;
+        size_t eq = arg.find('=');
+        if (arg.rfind("--", 0) == 0 && eq != std::string::npos) {
+            value = arg.substr(eq + 1);
+            arg = arg.substr(0, eq);
+            hasValue = true;
+        }
+        auto needValue = [&]() -> bool {
+            if (hasValue) return true;
+            if (i + 1 >= argc) {
+                std::printf("Missing value for %s\n", arg.c_str());
+                return false;
+            }
+            value = argv[++i];
+            return true;
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+            std::exit(0);
+        } else if (arg == "--self-test") {
+            opt.selfTest = true;
+        } else if (arg == "--server") {
+            if (!needValue()) return false;
+            opt.server = value;
+        } else if (arg == "--token") {
+            if (!needValue()) return false;
+            opt.token = value;
+        } else if (arg == "--host-id") {
+            if (!needValue()) return false;
+            opt.hostId = sanitizeHostId(value);
+        } else if (arg == "--name") {
+            if (!needValue()) return false;
+            opt.hostName = value;
+        } else if (arg == "--fps") {
+            if (!needValue()) return false;
+            opt.fps = std::clamp(std::atoi(value.c_str()), 1, 240);
+        } else if (arg == "--bitrate") {
+            if (!needValue()) return false;
+            opt.bitrate = std::clamp(std::atoi(value.c_str()), 100, 200000);
+        } else if (arg == "--monitor") {
+            if (!needValue()) return false;
+            opt.monitor = std::atoi(value.c_str());
+        } else if (arg == "--stun") {
+            if (!needValue()) return false;
+            splitStun(value);
+        } else if (arg == "--insecure-tls") {
+            opt.insecureTls = true;
+        } else if (arg == "--ca-cert") {
+            if (!needValue()) return false;
+            opt.caCert = value;
+        } else {
+            std::printf("Unknown option: %s\n", arg.c_str());
+            printUsage(argv[0]);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns the NAL unit types found in an Annex-B byte stream.
+std::vector<int> parseAnnexBNalTypes(const std::vector<uint8_t>& data) {
+    std::vector<int> types;
+    size_t i = 0;
+    while (i + 3 <= data.size()) {
+        size_t sc = std::string::npos;
+        size_t scLen = 0;
+        for (; i + 3 <= data.size(); ++i) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) {
+                    sc = i;
+                    scLen = 3;
+                    break;
+                }
+                if (i + 4 <= data.size() && data[i + 2] == 0 && data[i + 3] == 1) {
+                    sc = i;
+                    scLen = 4;
+                    break;
+                }
+            }
+        }
+        if (sc == std::string::npos) break;
+        const size_t pos = sc + scLen;
+        if (pos < data.size()) {
+            types.push_back(data[pos] & 0x1F);
+        }
+        i = pos + 1;
+    }
+    return types;
+}
+
+int runSelfTest(const Options& opt) {
+    std::printf("[self-test] CampusDesk host offline diagnostics (1.5s)\n");
+    std::fflush(stdout);
+
+    DxgiCapture capture;
+    std::string err;
+
+    const auto monitors = DxgiCapture::enumerateMonitors();
+    std::printf("[self-test] active desktop outputs: %zu\n", monitors.size());
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        const MonitorInfo& m = monitors[i];
+        std::printf("[self-test] monitor[%zu]: adapter=\"%s\" device=\"%s\" rect=(%ld,%ld)-(%ld,%ld) %dx%d\n",
+                    i, wideToUtf8(m.adapterName).c_str(), wideToUtf8(m.deviceName).c_str(),
+                    static_cast<long>(m.rect.left), static_cast<long>(m.rect.top),
+                    static_cast<long>(m.rect.right), static_cast<long>(m.rect.bottom), m.width,
+                    m.height);
+    }
+    std::fflush(stdout);
+
+    if (monitors.empty()) {
+        std::printf("[self-test] FAIL: no active desktop outputs found\n");
+        return 1;
+    }
+    if (opt.monitor < 0 || opt.monitor >= static_cast<int>(monitors.size())) {
+        std::printf("[self-test] FAIL: monitor index %d out of range (0..%zu)\n", opt.monitor,
+                    monitors.size() - 1);
+        return 1;
+    }
+
+    if (!capture.init(opt.monitor, &err)) {
+        std::printf("[self-test] FAIL: DXGI capture init failed: %s\n", err.c_str());
+        return 1;
+    }
+    const MonitorInfo& mon = monitors[static_cast<size_t>(opt.monitor)];
+    std::printf("[self-test] capture: DXGI Desktop Duplication on monitor %d (adapter=\"%s\") %dx%d\n",
+                opt.monitor, wideToUtf8(mon.adapterName).c_str(), capture.width(), capture.height());
+
+    MfEncoder encoder;
+    MfEncoder::Config cfg;
+    cfg.width = capture.width();
+    cfg.height = capture.height();
+    cfg.fps = opt.fps;
+    cfg.bitrateKbps = opt.bitrate;
+    if (!encoder.init(cfg, &err)) {
+        std::printf("[self-test] FAIL: Media Foundation encoder init failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf(
+        "[self-test] encoder: \"%s\" hardware=%s async=%s %dx%d @ %d fps, %d kbps\n",
+        encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
+        encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(), encoder.fps(),
+        encoder.bitrateKbps());
+    std::fflush(stdout);
+
+    WinInput input;
+    input.setMonitorRect(capture.monitorRect());
+
+    struct KeyExpect {
+        const char* code;
+        uint16_t vk;
+        uint16_t scan;
+        bool extended;
+    };
+    const KeyExpect keyTests[] = {
+        {"KeyA", 'A', 0x1E, false},         {"KeyZ", 'Z', 0x2C, false},
+        {"Digit0", '0', 0x0B, false},       {"Digit9", '9', 0x0A, false},
+        {"F1", VK_F1, 0x3B, false},         {"F12", VK_F12, 0x58, false},
+        {"ShiftLeft", VK_LSHIFT, 0x2A, false},
+        {"ShiftRight", VK_RSHIFT, 0x36, false},
+        {"ControlLeft", VK_LCONTROL, 0x1D, false},
+        {"ControlRight", VK_RCONTROL, 0x1D, true},
+        {"AltLeft", VK_LMENU, 0x38, false}, {"AltRight", VK_RMENU, 0x38, true},
+        {"MetaLeft", VK_LWIN, 0x5B, true},  {"MetaRight", VK_RWIN, 0x5C, true},
+        {"Enter", VK_RETURN, 0x1C, false},  {"Escape", VK_ESCAPE, 0x01, false},
+        {"Tab", VK_TAB, 0x0F, false},       {"Backspace", VK_BACK, 0x0E, false},
+        {"Space", VK_SPACE, 0x39, false},   {"ArrowUp", VK_UP, 0x48, true},
+        {"ArrowDown", VK_DOWN, 0x50, true}, {"ArrowLeft", VK_LEFT, 0x4B, true},
+        {"ArrowRight", VK_RIGHT, 0x4D, true},
+        {"PageUp", VK_PRIOR, 0x49, true},   {"PageDown", VK_NEXT, 0x51, true},
+        {"Delete", VK_DELETE, 0x53, true},  {"Home", VK_HOME, 0x47, true},
+        {"End", VK_END, 0x4F, true},        {"NumpadEnter", VK_RETURN, 0x1C, true},
+        {"NumpadAdd", VK_ADD, 0x4E, false}, {"Semicolon", VK_OEM_1, 0x27, false},
+        {"Slash", VK_OEM_2, 0x35, false},   {"ContextMenu", VK_APPS, 0x5D, true},
+        {"PrintScreen", VK_SNAPSHOT, 0x37, true},
+    };
+    bool keymapOk = true;
+    int keyPass = 0;
+    const int keyTotal =
+        static_cast<int>(sizeof(keyTests) / sizeof(keyTests[0]));
+    for (const auto& k : keyTests) {
+        uint16_t vk = 0;
+        uint16_t scan = 0;
+        bool ext = false;
+        if (!WinInput::lookupKey(k.code, vk, scan, ext) || vk != k.vk || scan != k.scan ||
+            ext != k.extended) {
+            std::printf("[self-test] keymap FAIL: %s -> vk=0x%02X scan=0x%02X ext=%d (expected vk=0x%02X scan=0x%02X ext=%d)\n",
+                        k.code, vk, scan, ext ? 1 : 0, k.vk, k.scan, k.extended ? 1 : 0);
+            keymapOk = false;
+        } else {
+            ++keyPass;
+        }
+    }
+    {
+        uint16_t vk = 0, scan = 0;
+        bool ext = false;
+        if (WinInput::lookupKey("NotARealKey", vk, scan, ext)) {
+            std::printf("[self-test] keymap FAIL: unknown key unexpectedly mapped\n");
+            keymapOk = false;
+        }
+    }
+    std::printf("[self-test] keymap: %d/%d W3C code lookups OK%s\n", keyPass, keyTotal,
+                keymapOk ? "" : " (with failures)");
+
+    auto start = Clock::now();
+    auto lastNudge = start;
+    bool nudged = false;
+    bool restorePending = false;
+    std::vector<uint8_t> cached;
+    int cachedW = 0;
+    int cachedH = 0;
+    int cachedStride = 0;
+    uint64_t capturedFrames = 0;
+    uint64_t encodedFrames = 0;
+    uint64_t keyframeCount = 0;
+    uint64_t totalBytes = 0;
+    bool annexBValid = true;
+    bool allKeyframesValid = true;
+    bool firstKeyframeValid = false;
+    std::string firstKeyframeInfo;
+    bool forcedKeyframeTested = false;
+    bool forcedKeyframeValid = false;
+    bool attemptForced = false;
+    bool initialKeyframeRequested = false;
+    bool fatalError = false;
+    auto lastEncode = start;
+    bool haveLastEncode = false;
+    const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
+
+    while (Clock::now() - start < std::chrono::milliseconds(1500)) {
+        const auto now = Clock::now();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        FrameView view{};
+        CaptureResult res = capture.acquireFrame(16, view, &err);
+        if (res == CaptureResult::Error) {
+            std::printf("[self-test] FAIL: capture error: %s\n", err.c_str());
+            fatalError = true;
+            break;
+        }
+        if (res == CaptureResult::AccessLost) {
+            std::printf("[self-test] capture: %s\n", err.c_str());
+            continue;
+        }
+
+        if (res == CaptureResult::Frame) {
+            ++capturedFrames;
+            if (restorePending) {
+                input.moveRelative(-3, -3);
+                restorePending = false;
+            }
+            cachedW = view.width;
+            cachedH = view.height;
+            cachedStride = cachedW * 4;
+            cached.resize(static_cast<size_t>(cachedW) * static_cast<size_t>(cachedH) * 4);
+            for (int y = 0; y < cachedH; ++y) {
+                std::memcpy(cached.data() + static_cast<size_t>(y) * static_cast<size_t>(cachedStride),
+                            view.data + static_cast<size_t>(y) * static_cast<size_t>(view.stride),
+                            static_cast<size_t>(cachedStride));
+            }
+        } else {
+            // Timeout: on an idle desktop nudge the cursor once to force a real frame.
+            if (capturedFrames == 0 && !nudged && elapsedMs >= 120) {
+                input.moveRelative(3, 3);
+                nudged = true;
+                restorePending = true;
+                std::printf("[self-test] desktop idle, nudging cursor to obtain a real DXGI frame\n");
+                continue;
+            }
+            if (cached.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if (haveLastEncode && Clock::now() - lastEncode < std::chrono::milliseconds(30)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+        }
+
+        if (cached.empty()) {
+            continue;
+        }
+
+        bool force = false;
+        if (!initialKeyframeRequested) {
+            force = true;
+            initialKeyframeRequested = true;
+        }
+        if (!forcedKeyframeTested && encodedFrames >= 1 && elapsedMs >= 750) {
+            force = true;
+            forcedKeyframeTested = true;
+            attemptForced = true;
+        }
+
+        EncodedFrame out;
+        std::string encErr;
+        if (!encoder.encode(cached.data(), cachedW, cachedH, cachedStride, force, out, &encErr)) {
+            std::printf("[self-test] FAIL: encode error: %s\n", encErr.c_str());
+            fatalError = true;
+            break;
+        }
+        lastEncode = Clock::now();
+        haveLastEncode = true;
+        if (out.data.empty()) {
+            continue;
+        }
+
+        ++encodedFrames;
+        totalBytes += out.data.size();
+
+        const auto nalTypes = parseAnnexBNalTypes(out.data);
+        bool hasSps = false;
+        bool hasPps = false;
+        bool hasIdr = false;
+        for (int t : nalTypes) {
+            if (t == 7) hasSps = true;
+            if (t == 8) hasPps = true;
+            if (t == 5) hasIdr = true;
+        }
+        const bool starts4Byte = out.data.size() >= 4 && out.data[0] == 0 && out.data[1] == 0 &&
+                                 out.data[2] == 0 && out.data[3] == 1;
+        if (!starts4Byte) annexBValid = false;
+
+        if (out.keyframe) {
+            ++keyframeCount;
+            const bool spsPpsFirst =
+                nalTypes.size() >= 3 && nalTypes[0] == 7 && nalTypes[1] == 8 && hasSps && hasPps &&
+                hasIdr;
+            if (!starts4Byte || !spsPpsFirst) {
+                allKeyframesValid = false;
+                std::printf(
+                    "[self-test] keyframe validation FAIL: bytes=%zu nals=%zu first=(%d,%d,%d) sps=%d pps=%d idr=%d\n",
+                    out.data.size(), nalTypes.size(),
+                    nalTypes.size() > 0 ? nalTypes[0] : -1,
+                    nalTypes.size() > 1 ? nalTypes[1] : -1,
+                    nalTypes.size() > 2 ? nalTypes[2] : -1, hasSps ? 1 : 0, hasPps ? 1 : 0,
+                    hasIdr ? 1 : 0);
+            }
+            if (!firstKeyframeValid) {
+                firstKeyframeValid = starts4Byte && spsPpsFirst;
+                char info[256];
+                std::snprintf(info, sizeof(info),
+                              "bytes=%zu nals=%zu types=[%d,%d,%d,...] SPS=%d PPS=%d IDR=%d",
+                              out.data.size(), nalTypes.size(),
+                              nalTypes.size() > 0 ? nalTypes[0] : -1,
+                              nalTypes.size() > 1 ? nalTypes[1] : -1,
+                              nalTypes.size() > 2 ? nalTypes[2] : -1, hasSps ? 1 : 0,
+                              hasPps ? 1 : 0, hasIdr ? 1 : 0);
+                firstKeyframeInfo = info;
+            }
+            if (attemptForced) {
+                forcedKeyframeValid = starts4Byte && spsPpsFirst;
+                attemptForced = false;
+            }
+        }
+    }
+
+    if (restorePending) {
+        input.moveRelative(-3, -3);
+    }
+
+    const int elapsedMs =
+        static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+    const double kbps = elapsedMs > 0
+                            ? static_cast<double>(totalBytes) * 8.0 / 1000.0 /
+                                  (static_cast<double>(elapsedMs) / 1000.0)
+                            : 0.0;
+    std::printf(
+        "[self-test] frames: captured=%llu encoded=%llu keyframes=%llu bytes=%llu avg=%.0f kbps in %d ms\n",
+        static_cast<unsigned long long>(capturedFrames),
+        static_cast<unsigned long long>(encodedFrames),
+        static_cast<unsigned long long>(keyframeCount),
+        static_cast<unsigned long long>(totalBytes), kbps, elapsedMs);
+    std::printf("[self-test] Annex-B start codes: %s\n", annexBValid ? "OK" : "FAIL");
+    std::printf("[self-test] keyframe SPS/PPS/IDR: %s%s%s\n",
+                allKeyframesValid && firstKeyframeValid ? "OK" : "FAIL",
+                firstKeyframeInfo.empty() ? "" : " - ", firstKeyframeInfo.c_str());
+    if (forcedKeyframeTested) {
+        std::printf("[self-test] forced keyframe (CODECAPI_AVEncVideoForceKeyFrame): %s\n",
+                    forcedKeyframeValid ? "OK" : "FAIL");
+    }
+
+    const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
+                      keyframeCount >= 1 && annexBValid && allKeyframesValid &&
+                      firstKeyframeValid && keymapOk;
+    std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
+    std::fflush(stdout);
+
+    encoder.shutdown();
+    capture.shutdown();
+    return pass ? 0 : 1;
+}
+
+struct WsEvent {
+    enum class Type { Open, Closed, Error, Message };
+    Type type;
+    std::string data;
+    uint64_t gen = 0;
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    Options opt;
+    if (!parseArgs(argc, argv, opt)) {
+        return 2;
+    }
+
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coInit = SUCCEEDED(coHr);
+    const bool coInitChangedMode = (coHr == RPC_E_CHANGED_MODE);
+    (void)coInitChangedMode;
+
+    SetConsoleCtrlHandler(ctrlHandler, TRUE);
+
+    int exitCode = 0;
+    if (opt.selfTest) {
+        exitCode = runSelfTest(opt);
+        if (coInit) CoUninitialize();
+        return exitCode;
+    }
+
+    // Shared state used across main thread and libdatachannel callback threads.
+    std::mutex wsEventMutex;
+    std::deque<WsEvent> wsEvents;
+    std::mutex signalMutex;
+    std::deque<std::string> signalQueue;
+    std::atomic<bool> keyframeNeeded{false};
+    std::mutex resyncMutex;
+    bool resyncPending = false;
+    Clock::time_point resyncAt{};
+    std::mutex encoderInfoMutex;
+    std::string encoderLabel;
+    std::atomic<int> statFps{0};
+    std::atomic<int> statKbps{0};
+
+    auto queueSignal = [&](const nlohmann::json& j) {
+        std::lock_guard<std::mutex> lock(signalMutex);
+        signalQueue.push_back(j.dump());
+    };
+
+    // Capture / encoder / input are declared before sessions so sessions are
+    // destroyed first (callback lambdas reference input).
+    DxgiCapture capture;
+    std::string capErr;
+    if (!capture.init(opt.monitor, &capErr)) {
+        logLine("DXGI capture init failed: %s", capErr.c_str());
+        if (coInit) CoUninitialize();
+        return 1;
+    }
+    logLine("capture ready: monitor %d %dx%d", opt.monitor, capture.width(), capture.height());
+
+    MfEncoder encoder;
+    MfEncoder::Config encCfg;
+    encCfg.width = capture.width();
+    encCfg.height = capture.height();
+    encCfg.fps = opt.fps;
+    encCfg.bitrateKbps = opt.bitrate;
+    if (!encoder.init(encCfg, &capErr)) {
+        logLine("Media Foundation encoder init failed: %s", capErr.c_str());
+        capture.shutdown();
+        if (coInit) CoUninitialize();
+        return 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(encoderInfoMutex);
+        encoderLabel = encoder.encoderName();
+    }
+    logLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps",
+            encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
+            encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(), encoder.fps(),
+            encoder.bitrateKbps());
+
+    WinInput input;
+    input.setMonitorRect(capture.monitorRect());
+
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+    if (qpcFreq.QuadPart <= 0) qpcFreq.QuadPart = 1;
+
+    std::map<std::string, std::shared_ptr<RtcSession>> sessions;
+
+    // Builds callbacks for a new client session.
+    auto buildCallbacks = [&](const std::string& clientId) {
+        RtcSession::Callbacks cb;
+        cb.onLocalOffer = [clientId, &queueSignal](const std::string& sdp) {
+            nlohmann::json j;
+            j["type"] = "offer";
+            j["targetId"] = clientId;
+            j["sdp"] = sdp;
+            queueSignal(j);
+        };
+        cb.onLocalCandidate = [clientId, &queueSignal](const std::string& candidate,
+                                                       const std::string& mid) {
+            if (candidate.empty()) return;
+            nlohmann::json j;
+            j["type"] = "ice";
+            j["targetId"] = clientId;
+            j["candidate"] = candidate;
+            j["mid"] = mid;
+            queueSignal(j);
+        };
+        cb.onVideoOpen = [clientId, &keyframeNeeded, &resyncMutex, &resyncPending, &resyncAt]() {
+            keyframeNeeded.store(true);
+            {
+                std::lock_guard<std::mutex> lk(resyncMutex);
+                resyncPending = true;
+                resyncAt = Clock::now() + std::chrono::milliseconds(500);
+            }
+            logLine("client %s video track open", clientId.c_str());
+        };
+        cb.onVideoClosed = [clientId]() {
+            logLine("client %s video track closed", clientId.c_str());
+        };
+        cb.onKeyframeRequest = [&keyframeNeeded]() { keyframeNeeded.store(true); };
+
+        cb.onMouseMove = [&input](double x, double y) { input.moveAbsolute(x, y); };
+        cb.onMouseRelative = [&input](int dx, int dy) { input.moveRelative(dx, dy); };
+        cb.onMouseButton = [&input](int button, bool down, std::optional<double> x,
+                                    std::optional<double> y) {
+            input.mouseButton(button, down, x, y);
+        };
+        cb.onMouseWheel = [&input](int dx, int dy) { input.mouseWheel(dx, dy); };
+        cb.onKey = [&input](const std::string& code, int vk, bool down) {
+            input.keyEvent(code, vk, down);
+        };
+        cb.onText = [&input](const std::string& text) { input.injectUnicodeText(text); };
+        cb.onReset = [&input]() { input.releaseAll(); };
+        cb.onClipboard = [&input](const std::string& text) { input.setClipboardText(text); };
+        cb.onPing = [&encoderInfoMutex, &encoderLabel, &statFps, &statKbps](uint64_t ts) -> std::string {
+            std::string label;
+            {
+                std::lock_guard<std::mutex> lk(encoderInfoMutex);
+                label = encoderLabel;
+            }
+            nlohmann::json j;
+            j["t"] = "pong";
+            j["ts"] = ts;
+            j["fps"] = statFps.load();
+            j["kbps"] = statKbps.load();
+            j["encoder"] = label;
+            return j.dump();
+        };
+        return cb;
+    };
+
+    // WebSocket signaling state (main thread owned).
+    std::shared_ptr<rtc::WebSocket> ws;
+    bool wsOpen = false;
+    bool wsConnecting = false;
+    uint64_t wsGen = 0;
+    Clock::time_point nextWsAttempt = Clock::now();
+
+    auto closeAllSessions = [&]() {
+        if (sessions.empty()) return;
+        for (auto& kv : sessions) {
+            logLine("closing session %s", kv.first.c_str());
+            kv.second->close();
+        }
+        sessions.clear();
+        input.releaseAll();
+    };
+
+    auto purgeClosedSessions = [&]() {
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            if (it->second->isClosed()) {
+                logLine("client %s session closed", it->first.c_str());
+                it->second->close();
+                it = sessions.erase(it);
+                input.releaseAll();
+            } else {
+                ++it;
+            }
+        }
+    };
+
+    auto sendSignalRaw = [&](const std::string& message) -> bool {
+        if (!ws || !wsOpen) return false;
+        try {
+            if (!ws->send(message)) {
+                logLine("WebSocket send failed (%zu bytes)", message.size());
+                return false;
+            }
+            return true;
+        } catch (const std::exception& e) {
+            logLine("WebSocket send exception: %s", e.what());
+        } catch (...) {
+            logLine("WebSocket send exception");
+        }
+        return false;
+    };
+
+    auto flushSignals = [&]() {
+        std::deque<std::string> msgs;
+        {
+            std::lock_guard<std::mutex> lk(signalMutex);
+            msgs.swap(signalQueue);
+        }
+        if (msgs.empty() || !ws || !wsOpen) {
+            return;
+        }
+        for (const auto& m : msgs) {
+            sendSignalRaw(m);
+        }
+    };
+
+    std::function<void(const std::string&)> handleSignalMessage;
+    handleSignalMessage = [&](const std::string& text) {
+        auto j = nlohmann::json::parse(text, nullptr, false);
+        if (j.is_discarded() || !j.is_object()) {
+            logLine("signaling: invalid JSON message");
+            return;
+        }
+        const std::string type = j.value("type", std::string());
+        if (type == "registered") {
+            logLine("signaling: registered as host %s (%s)",
+                    j.value("hostId", opt.hostId).c_str(), opt.hostName.c_str());
+        } else if (type == "client_connect") {
+            const std::string clientId = j.value("clientId", std::string());
+            if (clientId.empty()) {
+                logLine("signaling: client_connect without clientId");
+                return;
+            }
+            auto existing = sessions.find(clientId);
+            if (existing != sessions.end()) {
+                existing->second->close();
+                sessions.erase(existing);
+                input.releaseAll();
+            }
+            auto session = std::make_shared<RtcSession>(clientId, opt.stun,
+                                                        buildCallbacks(clientId));
+            session->setMeta(capture.width(), capture.height());
+            sessions[clientId] = session;
+            logLine("signaling: client %s connecting, creating offer", clientId.c_str());
+            if (!session->start()) {
+                logLine("failed to start WebRTC session for %s", clientId.c_str());
+                sessions.erase(clientId);
+            }
+        } else if (type == "answer") {
+            const std::string clientId = j.value("clientId", std::string());
+            const std::string sdp = j.value("sdp", std::string());
+            auto it = sessions.find(clientId);
+            if (it == sessions.end()) {
+                logLine("signaling: answer for unknown client %s", clientId.c_str());
+            } else {
+                logLine("signaling: answer from %s (%zu bytes)", clientId.c_str(), sdp.size());
+                it->second->setRemoteAnswer(sdp);
+            }
+        } else if (type == "ice") {
+            const std::string clientId = j.value("clientId", std::string());
+            const std::string candidate = j.value("candidate", std::string());
+            const std::string mid = j.value("mid", std::string());
+            auto it = sessions.find(clientId);
+            if (it != sessions.end()) {
+                it->second->addRemoteCandidate(candidate, mid);
+            } else {
+                logLine("signaling: ice for unknown client %s", clientId.c_str());
+            }
+        } else if (type == "client_disconnect") {
+            const std::string clientId = j.value("clientId", std::string());
+            auto it = sessions.find(clientId);
+            if (it != sessions.end()) {
+                logLine("signaling: client %s disconnected", clientId.c_str());
+                it->second->close();
+                sessions.erase(it);
+                input.releaseAll();
+            }
+        } else if (type == "ws_ping") {
+            queueSignal(nlohmann::json{{"type", "ws_pong"}});
+        } else if (type == "ws_pong") {
+            // keepalive reply, ignore
+        } else if (type == "error") {
+            logLine("signaling error: code=%s message=%s",
+                    j.value("code", std::string()).c_str(),
+                    j.value("message", std::string()).c_str());
+        } else {
+            logLine("signaling: unhandled message type \"%s\"", type.c_str());
+        }
+    };
+
+    auto connectWs = [&]() {
+        if (ws) return;
+        const uint64_t gen = ++wsGen;
+        rtc::WebSocket::Configuration wsConfig;
+        wsConfig.disableTlsVerification = opt.insecureTls;
+        if (!opt.caCert.empty()) {
+            wsConfig.caCertificatePemFile = opt.caCert;
+        }
+        auto sock = std::make_shared<rtc::WebSocket>(std::move(wsConfig));
+        ws = sock;
+        wsConnecting = true;
+        sock->onOpen([&wsEventMutex, &wsEvents, gen]() {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            wsEvents.push_back({WsEvent::Type::Open, {}, gen});
+        });
+        sock->onClosed([&wsEventMutex, &wsEvents, gen]() {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            wsEvents.push_back({WsEvent::Type::Closed, {}, gen});
+        });
+        sock->onError([&wsEventMutex, &wsEvents, gen](std::string error) {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            wsEvents.push_back({WsEvent::Type::Error, std::move(error), gen});
+        });
+        sock->onMessage([&wsEventMutex, &wsEvents, gen](rtc::message_variant data) {
+            if (std::holds_alternative<std::string>(data)) {
+                std::lock_guard<std::mutex> lk(wsEventMutex);
+                wsEvents.push_back(
+                    {WsEvent::Type::Message, std::get<std::string>(data), gen});
+            }
+        });
+        logLine("connecting to signaling server %s", opt.server.c_str());
+        try {
+            sock->open(opt.server);
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            wsEvents.push_back({WsEvent::Type::Error, e.what(), gen});
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            wsEvents.push_back({WsEvent::Type::Error, "unknown error", gen});
+        }
+    };
+
+    auto teardownWs = [&](const char* reason) {
+        logLine("signaling connection lost (%s); retrying in 3s", reason);
+        wsOpen = false;
+        wsConnecting = false;
+        ++wsGen; // ignore late events from the old socket
+        if (ws) {
+            try {
+                ws->close();
+            } catch (...) {
+            }
+            ws.reset();
+        }
+        closeAllSessions();
+        {
+            std::lock_guard<std::mutex> lk(signalMutex);
+            signalQueue.clear();
+        }
+        nextWsAttempt = Clock::now() + std::chrono::seconds(3);
+    };
+
+    auto processWsEvents = [&]() {
+        std::deque<WsEvent> events;
+        {
+            std::lock_guard<std::mutex> lk(wsEventMutex);
+            events.swap(wsEvents);
+        }
+        for (auto& ev : events) {
+            if (ev.gen != wsGen) continue;
+            switch (ev.type) {
+                case WsEvent::Type::Open: {
+                    wsOpen = true;
+                    wsConnecting = false;
+                    logLine("signaling connected");
+                    nlohmann::json reg;
+                    reg["type"] = "register";
+                    reg["role"] = "host";
+                    reg["hostId"] = opt.hostId;
+                    reg["hostName"] = opt.hostName;
+                    reg["token"] = opt.token;
+                    reg["screen"] = {{"width", capture.width()}, {"height", capture.height()}};
+                    queueSignal(reg);
+                    break;
+                }
+                case WsEvent::Type::Message:
+                    handleSignalMessage(ev.data);
+                    break;
+                case WsEvent::Type::Error:
+                    logLine("signaling error: %s", ev.data.c_str());
+                    if (wsOpen || wsConnecting) {
+                        teardownWs("error");
+                    }
+                    break;
+                case WsEvent::Type::Closed:
+                    if (wsOpen || wsConnecting) {
+                        teardownWs("closed");
+                    }
+                    break;
+            }
+        }
+    };
+
+    auto checkResync = [&]() {
+        std::lock_guard<std::mutex> lk(resyncMutex);
+        if (resyncPending && Clock::now() >= resyncAt) {
+            resyncPending = false;
+            keyframeNeeded.store(true);
+        }
+    };
+
+    auto consumeKeyframe = [&]() -> bool {
+        checkResync();
+        return keyframeNeeded.exchange(false);
+    };
+
+    // Encoded frame statistics (sliding 0.5s window).
+    auto statWindowStart = Clock::now();
+    uint64_t statWindowFrames = 0;
+    uint64_t statWindowBytes = 0;
+
+    // Timestamp helper (90 kHz).
+    bool haveBaseQpc = false;
+    int64_t baseQpc = 0;
+    bool haveLastTs = false;
+    uint32_t lastTs = 0;
+    auto computeTs90k = [&](int64_t qpc) -> uint32_t {
+        if (!haveBaseQpc) {
+            baseQpc = qpc;
+            haveBaseQpc = true;
+        }
+        const int64_t delta = qpc >= baseQpc ? qpc - baseQpc : 0;
+        uint32_t ts = static_cast<uint32_t>(
+            static_cast<uint64_t>(delta) * 90000ull / static_cast<uint64_t>(qpcFreq.QuadPart));
+        if (haveLastTs && static_cast<int32_t>(ts - lastTs) <= 0) {
+            ts = lastTs + 1;
+        }
+        lastTs = ts;
+        haveLastTs = true;
+        return ts;
+    };
+
+    // Cached last captured frame (BGRA, contiguous).
+    std::vector<uint8_t> cachedFrame;
+    int cachedW = 0;
+    int cachedH = 0;
+    int cachedStride = 0;
+    bool haveCachedFrame = false;
+
+    Clock::time_point lastEncodeErrorLog{};
+    auto encodeAndSend = [&](const uint8_t* data, int w, int h, int stride, int64_t qpc,
+                             bool force) -> bool {
+        EncodedFrame out;
+        std::string encErr;
+        if (!encoder.encode(data, w, h, stride, force, out, &encErr)) {
+            const auto now = Clock::now();
+            if (now - lastEncodeErrorLog > std::chrono::seconds(1)) {
+                lastEncodeErrorLog = now;
+                logLine("encode failed: %s", encErr.c_str());
+            }
+            return false;
+        }
+        if (out.data.empty()) return false;
+
+        const uint32_t ts = computeTs90k(qpc);
+        int sentTo = 0;
+        for (auto& kv : sessions) {
+            RtcSession& s = *kv.second;
+            if (!s.isClosed() && s.isVideoOpen()) {
+                if (s.sendVideoFrame(out.data.data(), out.data.size(), ts)) {
+                    ++sentTo;
+                }
+            }
+        }
+
+        ++statWindowFrames;
+        statWindowBytes += out.data.size();
+        const auto statNow = Clock::now();
+        const double elapsedSec = std::chrono::duration<double>(statNow - statWindowStart).count();
+        if ((statWindowFrames > 0 && elapsedSec >= 0.5) || (statWindowFrames == 0 && elapsedSec >= 1.0)) {
+            const double denom = elapsedSec > 0.001 ? elapsedSec : 0.001;
+            statFps.store(static_cast<int>(std::llround(static_cast<double>(statWindowFrames) / denom)));
+            statKbps.store(static_cast<int>(std::llround(
+                static_cast<double>(statWindowBytes) * 8.0 / 1000.0 / denom)));
+            statWindowStart = statNow;
+            statWindowFrames = 0;
+            statWindowBytes = 0;
+        }
+        (void)sentTo;
+        return true;
+    };
+
+    logLine("host ready: hostId=%s name=\"%s\" server=%s selfStun=%zu token=%s",
+            opt.hostId.c_str(), opt.hostName.c_str(), opt.server.c_str(), opt.stun.size(),
+            opt.token.empty() ? "<empty>" : "<set>");
+
+    const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
+    Clock::time_point nextFrameDeadline{};
+    bool haveDeadline = false;
+
+    while (g_running.load()) {
+        if (!ws && Clock::now() >= nextWsAttempt) {
+            connectWs();
+        }
+
+        processWsEvents();
+        flushSignals();
+        purgeClosedSessions();
+        checkResync();
+
+        // Bidirectional clipboard sync while any client is connected.
+        if (!sessions.empty()) {
+            std::string clip;
+            if (input.pollClipboardChange(clip)) {
+                for (auto& kv : sessions) {
+                    kv.second->sendClipboard(clip);
+                }
+            }
+        }
+
+        // Update idle statistics so pong reflects reality when the desktop is static.
+        {
+            const auto now = Clock::now();
+            const double elapsedSec = std::chrono::duration<double>(now - statWindowStart).count();
+            if (statWindowFrames == 0 && elapsedSec >= 1.0) {
+                statFps.store(0);
+                statKbps.store(0);
+                statWindowStart = now;
+            }
+        }
+
+        bool anyVideo = false;
+        for (auto& kv : sessions) {
+            if (!kv.second->isClosed() && kv.second->isVideoOpen()) {
+                anyVideo = true;
+                break;
+            }
+        }
+
+        if (!anyVideo) {
+            haveDeadline = false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        const auto now = Clock::now();
+        int waitMs = 16;
+        if (haveDeadline && now < nextFrameDeadline) {
+            const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   nextFrameDeadline - now)
+                                   .count();
+            const int remMs = static_cast<int>((remUs + 999) / 1000);
+            waitMs = std::clamp(remMs, 1, 16);
+        }
+        if (static_cast<int>(frameInterval.count() / 1000) < waitMs &&
+            (!haveDeadline || now >= nextFrameDeadline)) {
+            waitMs = std::clamp(static_cast<int>(frameInterval.count() / 1000), 1, 16);
+        }
+
+        FrameView view{};
+        std::string captureError;
+        const CaptureResult res = capture.acquireFrame(waitMs, view, &captureError);
+
+        if (res == CaptureResult::Timeout) {
+            // On an idle desktop, still emit requested keyframes from the cached frame.
+            checkResync();
+            if (keyframeNeeded.load() && haveCachedFrame && !cachedFrame.empty()) {
+                keyframeNeeded.store(false);
+                LARGE_INTEGER qpcNow{};
+                QueryPerformanceCounter(&qpcNow);
+                if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride,
+                                   qpcNow.QuadPart, true)) {
+                    keyframeNeeded.store(true);
+                } else {
+                    nextFrameDeadline = Clock::now() + frameInterval;
+                    haveDeadline = true;
+                }
+            }
+            continue;
+        }
+        if (res == CaptureResult::AccessLost) {
+            logLine("capture: %s", captureError.c_str());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        if (res == CaptureResult::Error) {
+            logLine("capture error: %s", captureError.c_str());
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
+        // Cap frame rate: if a new frame arrived early, hold it until its slot.
+        auto frameNow = Clock::now();
+        if (haveDeadline && frameNow < nextFrameDeadline) {
+            std::this_thread::sleep_until(nextFrameDeadline);
+            frameNow = Clock::now();
+        }
+
+        input.setMonitorRect(capture.monitorRect());
+
+        if (view.width != encoder.width() || view.height != encoder.height() ||
+            view.width != cachedW || view.height != cachedH) {
+            if (view.width != encoder.width() || view.height != encoder.height()) {
+                logLine("resolution change: capture %dx%d (encoder was %dx%d), reinitializing",
+                        view.width, view.height, encoder.width(), encoder.height());
+                MfEncoder::Config newCfg;
+                newCfg.width = view.width;
+                newCfg.height = view.height;
+                newCfg.fps = opt.fps;
+                newCfg.bitrateKbps = opt.bitrate;
+                std::string reErr;
+                if (encoder.init(newCfg, &reErr)) {
+                    {
+                        std::lock_guard<std::mutex> lk(encoderInfoMutex);
+                        encoderLabel = encoder.encoderName();
+                    }
+                    keyframeNeeded.store(true);
+                    for (auto& kv : sessions) {
+                        kv.second->setMeta(view.width, view.height);
+                    }
+                    logLine("encoder reinitialized: %s %dx%d", encoder.encoderName().c_str(),
+                            encoder.width(), encoder.height());
+                } else {
+                    logLine("encoder reinitialization failed: %s", reErr.c_str());
+                }
+            }
+            cachedW = view.width;
+            cachedH = view.height;
+            cachedStride = cachedW * 4;
+            cachedFrame.resize(static_cast<size_t>(cachedW) * static_cast<size_t>(cachedH) * 4);
+        }
+
+        for (int y = 0; y < cachedH; ++y) {
+            std::memcpy(cachedFrame.data() + static_cast<size_t>(y) * static_cast<size_t>(cachedStride),
+                        view.data + static_cast<size_t>(y) * static_cast<size_t>(view.stride),
+                        static_cast<size_t>(cachedStride));
+        }
+        haveCachedFrame = true;
+
+        const bool force = consumeKeyframe();
+        if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride, view.qpc, force) &&
+            force) {
+            keyframeNeeded.store(true);
+        }
+
+        nextFrameDeadline = Clock::now() + frameInterval;
+        haveDeadline = true;
+    }
+
+    logLine("shutting down...");
+    wsOpen = false;
+    if (ws) {
+        try {
+            ws->close();
+        } catch (...) {
+        }
+        ws.reset();
+    }
+    closeAllSessions();
+    input.releaseAll();
+    encoder.shutdown();
+    capture.shutdown();
+    if (coInit) CoUninitialize();
+    logLine("exit");
+    return exitCode;
+}

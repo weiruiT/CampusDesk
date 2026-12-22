@@ -1,0 +1,374 @@
+"""Automated tests for CampusDesk signaling server."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from main import DEFAULT_TOKEN, WEB_DIR, create_app  # noqa: E402
+
+TOKEN = "test-secret-token"
+
+
+@pytest.fixture
+def app():
+    return create_app(token=TOKEN, web_dir=WEB_DIR, ice_servers=[])
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app) as c:
+        yield c
+
+
+def register_msg(host_id: str = "workstation-1", token: str = TOKEN) -> dict:
+    return {
+        "type": "register",
+        "role": "host",
+        "hostId": host_id,
+        "hostName": "My Desktop",
+        "token": token,
+        "screen": {"width": 1920, "height": 1080},
+    }
+
+
+def auth_msg(token: str = TOKEN) -> dict:
+    return {"type": "auth", "role": "client", "token": token}
+
+
+def register_host(ws, host_id: str = "workstation-1") -> dict:
+    ws.send_json(register_msg(host_id))
+    msg = ws.receive_json()
+    assert msg == {"type": "registered", "role": "host", "hostId": host_id}
+    return msg
+
+
+def auth_client(ws) -> dict:
+    ws.send_json(auth_msg())
+    msg = ws.receive_json()
+    assert msg["type"] == "auth_ok"
+    return msg
+
+
+# ---------------------------------------------------------------------------
+# HTTP endpoints & static files
+# ---------------------------------------------------------------------------
+
+
+def test_health(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok", "hosts": 0}
+
+
+def test_config_empty_by_default(client):
+    r = client.get("/api/config")
+    assert r.status_code == 200
+    assert r.json() == {"iceServers": []}
+
+
+def test_config_with_stun(app):
+    stun = [{"urls": ["stun:stun.example.org:3478"]}]
+    app2 = create_app(token=TOKEN, web_dir=WEB_DIR, ice_servers=stun)
+    with TestClient(app2) as c:
+        r = c.get("/api/config")
+        assert r.status_code == 200
+        assert r.json() == {"iceServers": stun}
+
+
+def test_index_served(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    body = r.text
+    assert "CampusDesk" in body
+    assert "remoteVideo" in body
+    for asset in ("style.css", "app.js", "manifest.json"):
+        resp = client.get(f"/{asset}")
+        assert resp.status_code == 200, asset
+    icon = client.get("/icon.svg")
+    assert icon.status_code == 200
+    assert "svg" in icon.headers["content-type"]
+
+
+# ---------------------------------------------------------------------------
+# Authentication failures
+# ---------------------------------------------------------------------------
+
+
+def test_host_auth_failure(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json(register_msg(token="wrong-token"))
+        msg = ws.receive_json()
+        assert msg == {
+            "type": "error",
+            "code": "unauthorized",
+            "message": "Invalid token",
+        }
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
+def test_client_auth_failure(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json(auth_msg(token="nope"))
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["code"] == "unauthorized"
+        assert msg["message"] == "Invalid token"
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+
+
+def test_unauthenticated_message_rejected(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "connect", "hostId": "x"})
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["code"] == "unauthorized"
+
+
+def test_invalid_json_rejected(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text("{not json")
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["code"] == "invalid_message"
+
+
+# ---------------------------------------------------------------------------
+# Registration & discovery
+# ---------------------------------------------------------------------------
+
+
+def test_client_auth_returns_empty_hosts(client):
+    with client.websocket_connect("/ws") as ws:
+        msg = auth_client(ws)
+        assert msg["clientId"].startswith("c-")
+        assert msg["hosts"] == []
+
+
+def test_host_register_broadcasts_host_list(client):
+    with client.websocket_connect("/ws") as cws:
+        auth_client(cws)
+        with client.websocket_connect("/ws") as hws:
+            register_host(hws)
+            msg = cws.receive_json()
+            assert msg["type"] == "host_list"
+            assert len(msg["hosts"]) == 1
+            host = msg["hosts"][0]
+            assert host == {
+                "hostId": "workstation-1",
+                "hostName": "My Desktop",
+                "online": True,
+                "screen": {"width": 1920, "height": 1080},
+            }
+        # host disconnected -> updated host_list broadcast
+        msg = cws.receive_json()
+        assert msg == {"type": "host_list", "hosts": []}
+
+
+def test_client_auth_receives_existing_hosts(client):
+    with client.websocket_connect("/ws") as hws:
+        register_host(hws)
+        with client.websocket_connect("/ws") as cws:
+            msg = auth_client(cws)
+            assert len(msg["hosts"]) == 1
+            assert msg["hosts"][0]["hostId"] == "workstation-1"
+
+
+def test_health_reports_online_hosts(client):
+    with client.websocket_connect("/ws") as hws:
+        register_host(hws)
+        assert client.get("/api/health").json() == {"status": "ok", "hosts": 1}
+    assert client.get("/api/health").json() == {"status": "ok", "hosts": 0}
+
+
+def test_stale_host_replaced_cleanly(client):
+    with client.websocket_connect("/ws") as cws:
+        auth_client(cws)
+        with client.websocket_connect("/ws") as h1:
+            register_host(h1, "dup-host")
+            msg = cws.receive_json()
+            assert len(msg["hosts"]) == 1
+            with client.websocket_connect("/ws") as h2:
+                h2.send_json(register_msg("dup-host"))
+                # h2 receives registered; cws receives host_list
+                assert h2.receive_json() == {
+                    "type": "registered",
+                    "role": "host",
+                    "hostId": "dup-host",
+                }
+                msg = cws.receive_json()
+                assert msg["type"] == "host_list"
+                assert len(msg["hosts"]) == 1
+                assert msg["hosts"][0]["hostId"] == "dup-host"
+                # h1 should be closed by server
+                with pytest.raises(WebSocketDisconnect):
+                    h1.receive_json()
+                # h2 still usable after h1's socket closed
+                cws.send_json({"type": "connect", "hostId": "dup-host"})
+                cc = h2.receive_json()
+                assert cc["type"] == "client_connect"
+        # after h2 disconnects, host list empty (stale cleanup did not break registry)
+        msg = cws.receive_json()
+        assert msg == {"type": "host_list", "hosts": []}
+
+
+def test_connect_unknown_host_returns_host_offline(client):
+    with client.websocket_connect("/ws") as cws:
+        auth_client(cws)
+        cws.send_json({"type": "connect", "hostId": "ghost"})
+        msg = cws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["code"] == "host_offline"
+
+
+# ---------------------------------------------------------------------------
+# Full signaling flow
+# ---------------------------------------------------------------------------
+
+
+def test_full_webrtc_signaling_flow(client):
+    with client.websocket_connect("/ws") as cws, client.websocket_connect("/ws") as hws:
+        auth = auth_client(cws)
+        client_id = auth["clientId"]
+        register_host(hws)
+        assert cws.receive_json()["type"] == "host_list"
+
+        # 1. connect -> client_connect
+        cws.send_json({"type": "connect", "hostId": "workstation-1"})
+        cc = hws.receive_json()
+        assert cc == {"type": "client_connect", "clientId": client_id}
+
+        # 2. host offer -> client
+        hws.send_json({"type": "offer", "targetId": client_id, "sdp": "v=0\r\nOFFER"})
+        offer = cws.receive_json()
+        assert offer == {"type": "offer", "hostId": "workstation-1", "sdp": "v=0\r\nOFFER"}
+
+        # 3. client answer -> host
+        cws.send_json({"type": "answer", "hostId": "workstation-1", "sdp": "v=0\r\nANSWER"})
+        answer = hws.receive_json()
+        assert answer == {
+            "type": "answer",
+            "clientId": client_id,
+            "sdp": "v=0\r\nANSWER",
+        }
+
+        # 4a. host ICE -> client
+        hws.send_json(
+            {
+                "type": "ice",
+                "targetId": client_id,
+                "candidate": "candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host",
+                "mid": "0",
+            }
+        )
+        ice_to_client = cws.receive_json()
+        assert ice_to_client == {
+            "type": "ice",
+            "hostId": "workstation-1",
+            "candidate": "candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host",
+            "mid": "0",
+        }
+
+        # 4b. client ICE -> host
+        cws.send_json(
+            {
+                "type": "ice",
+                "hostId": "workstation-1",
+                "candidate": "candidate:2 1 udp 2122260223 192.168.1.20 50001 typ host",
+                "mid": "0",
+            }
+        )
+        ice_to_host = hws.receive_json()
+        assert ice_to_host == {
+            "type": "ice",
+            "clientId": client_id,
+            "candidate": "candidate:2 1 udp 2122260223 192.168.1.20 50001 typ host",
+            "mid": "0",
+        }
+
+        # 5. explicit disconnect -> client_disconnect
+        cws.send_json({"type": "disconnect", "hostId": "workstation-1"})
+        dc = hws.receive_json()
+        assert dc == {"type": "client_disconnect", "clientId": client_id}
+
+
+def test_unexpected_client_disconnect_notifies_host(client):
+    with client.websocket_connect("/ws") as hws:
+        register_host(hws)
+        with client.websocket_connect("/ws") as cws:
+            auth = auth_client(cws)
+            client_id = auth["clientId"]
+            cws.send_json({"type": "connect", "hostId": "workstation-1"})
+            assert hws.receive_json() == {
+                "type": "client_connect",
+                "clientId": client_id,
+            }
+        # client WS closed abruptly
+        msg = hws.receive_json()
+        assert msg == {"type": "client_disconnect", "clientId": client_id}
+
+
+def test_client_connected_to_multiple_hosts_disconnect_notifies_all(client):
+    with client.websocket_connect("/ws") as h1, client.websocket_connect("/ws") as h2:
+        register_host(h1, "host-a")
+        register_host(h2, "host-b")
+        with client.websocket_connect("/ws") as cws:
+            auth = auth_client(cws)
+            cid = auth["clientId"]
+            cws.send_json({"type": "connect", "hostId": "host-a"})
+            cws.send_json({"type": "connect", "hostId": "host-b"})
+            assert h1.receive_json() == {"type": "client_connect", "clientId": cid}
+            assert h2.receive_json() == {"type": "client_connect", "clientId": cid}
+        assert h1.receive_json() == {"type": "client_disconnect", "clientId": cid}
+        assert h2.receive_json() == {"type": "client_disconnect", "clientId": cid}
+
+
+def test_explicit_disconnect_not_repeated_on_ws_close(client):
+    with client.websocket_connect("/ws") as hws:
+        register_host(hws)
+        with client.websocket_connect("/ws") as cws:
+            auth = auth_client(cws)
+            cid = auth["clientId"]
+            cws.send_json({"type": "connect", "hostId": "workstation-1"})
+            hws.receive_json()
+            cws.send_json({"type": "disconnect", "hostId": "workstation-1"})
+            assert hws.receive_json() == {"type": "client_disconnect", "clientId": cid}
+            # no duplicate message should arrive; verify with a ping round-trip
+            hws.send_json({"type": "ws_ping"})
+            assert hws.receive_json() == {"type": "ws_pong"}
+
+
+# ---------------------------------------------------------------------------
+# Keepalive
+# ---------------------------------------------------------------------------
+
+
+def test_ws_ping_pong(client):
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "ws_ping"})
+        assert ws.receive_json() == {"type": "ws_pong"}
+        ws.send_json({"type": "ws_ping"})
+        assert ws.receive_json() == {"type": "ws_pong"}
+
+
+def test_ws_ping_pong_authenticated(client):
+    with client.websocket_connect("/ws") as cws, client.websocket_connect("/ws") as hws:
+        auth_client(cws)
+        register_host(hws)
+        cws.receive_json()  # host_list
+        hws.send_json({"type": "ws_ping"})
+        assert hws.receive_json() == {"type": "ws_pong"}
+        cws.send_json({"type": "ws_ping"})
+        assert cws.receive_json() == {"type": "ws_pong"}
+
+
+def test_default_token():
+    assert DEFAULT_TOKEN == "campusdesk"

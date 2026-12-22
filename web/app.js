@@ -1,0 +1,1752 @@
+'use strict';
+
+/* =========================================================================
+ * CampusDesk Web / iPad PWA client
+ * Zero-build vanilla JS. Protocol: docs/PROTOCOL.md
+ * ========================================================================= */
+
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  overlay: $('connectOverlay'),
+  tokenInput: $('tokenInput'),
+  btnTokenToggle: $('btnTokenToggle'),
+  saveToken: $('saveToken'),
+  btnConnect: $('btnConnect'),
+  connectDot: $('connectDot'),
+  connectStatus: $('connectStatus'),
+  hostCount: $('hostCount'),
+  hostList: $('hostList'),
+
+  stage: $('remoteStage'),
+  remoteVideo: $('remoteVideo'),
+  placeholder: $('videoPlaceholder'),
+  placeholderText: $('placeholderText'),
+  inputLayer: $('inputLayer'),
+
+  hud: $('hud'),
+  hudStatusDot: $('hudStatusDot'),
+  hudTitle: $('hudTitle'),
+  hudStatus: $('hudStatus'),
+  btnHudToggle: $('btnHudToggle'),
+  hudIce: $('hudIce'),
+  hudRtt: $('hudRtt'),
+  hudFps: $('hudFps'),
+  hudKbps: $('hudKbps'),
+  hudEncoder: $('hudEncoder'),
+  hudMode: $('hudMode'),
+  btnMode: $('btnMode'),
+  btnKeyframe: $('btnKeyframe'),
+  btnFullscreen: $('btnFullscreen'),
+  btnShortcutsToggle: $('btnShortcutsToggle'),
+  btnDisconnect: $('btnDisconnect'),
+
+  clipBanner: $('clipBanner'),
+  clipBannerText: $('clipBannerText'),
+  btnClipCopy: $('btnClipCopy'),
+  btnClipDismiss: $('btnClipDismiss'),
+
+  shortcutPanel: $('shortcutPanel'),
+  btnShortcutsHide: $('btnShortcutsHide'),
+  textInput: $('textInput'),
+  btnTextSend: $('btnTextSend'),
+  clipInput: $('clipInput'),
+  btnClipSend: $('btnClipSend'),
+  btnClipRead: $('btnClipRead'),
+
+  toast: $('toast'),
+};
+
+const TOUCH_DEVICE =
+  (navigator.maxTouchPoints || 0) > 0 ||
+  window.matchMedia('(pointer: coarse)').matches;
+
+const DOUBLE_TAP_MS = 320;
+const TAP_MAX_MS = 260;
+const TAP_MAX_MOVE = 12;
+const TRACKPAD_SENSITIVITY = 1.4;
+
+const state = {
+  ws: null,
+  wsReady: false,
+  authed: false,
+  clientId: null,
+  token: '',
+  hosts: [],
+  hostId: null,
+  hostName: '',
+
+  inSession: false,
+  pc: null,
+  mouseDC: null,
+  ctrlDC: null,
+  pendingCandidates: [],
+  iceServers: [],
+  configLoaded: false,
+  media: { w: 0, h: 0 },
+
+  touchMode: TOUCH_DEVICE ? 'trackpad' : 'direct',
+  stickyMods: new Set(),
+
+  rtt: null,
+  fps: 0,
+  kbps: 0,
+  encoder: '',
+  statFps: 0,
+  statKbps: 0,
+  codecName: '',
+  pairInfo: null,
+  statsPrev: null,
+  lastClip: '',
+
+  pingTimer: null,
+  statsTimer: null,
+};
+
+/* =========================================================================
+ * Utilities
+ * ========================================================================= */
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+function clamp01(n) {
+  return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+
+let toastTimer = null;
+function showToast(text, kind = '', ms = 2600) {
+  if (!els.toast) return;
+  els.toast.textContent = text;
+  els.toast.className = 'toast' + (kind ? ' ' + kind : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.add('hidden'), ms);
+}
+
+function setConnectStatus(text, kind = 'off') {
+  els.connectStatus.textContent = text;
+  els.connectDot.className = 'dot ' + kind;
+}
+
+function setHudConn(status) {
+  els.hudStatus.textContent = status;
+  const map = {
+    connected: 'ok',
+    connecting: 'warn',
+    new: 'warn',
+    disconnected: 'warn',
+    failed: 'err',
+    closed: 'err',
+  };
+  els.hudStatusDot.className = 'dot ' + (map[status] || '');
+}
+
+/* =========================================================================
+ * Signaling (WebSocket)
+ * ========================================================================= */
+
+function wsUrl() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws`;
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch('/api/config', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.iceServers)) state.iceServers = data.iceServers;
+    }
+  } catch (err) {
+    console.warn('Failed to load /api/config', err);
+  } finally {
+    state.configLoaded = true;
+  }
+}
+
+function sendSignal(obj) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify(obj));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function connectToServer() {
+  const token = els.tokenInput.value.trim();
+  if (!token) {
+    setConnectStatus('Please enter the server token', 'err');
+    return;
+  }
+
+  state.token = token;
+  try {
+    if (els.saveToken.checked) {
+      localStorage.setItem('campusdesk.token', token);
+      localStorage.setItem('campusdesk.saveToken', '1');
+    } else {
+      localStorage.removeItem('campusdesk.token');
+      localStorage.setItem('campusdesk.saveToken', '0');
+    }
+  } catch (err) {
+    /* storage may be unavailable in private mode */
+  }
+
+  if (state.ws) {
+    try {
+      state.ws.onclose = null;
+      state.ws.onmessage = null;
+      state.ws.close();
+    } catch (err) {
+      /* ignore */
+    }
+    state.ws = null;
+  }
+
+  state.authed = false;
+  state.clientId = null;
+  state.wsReady = false;
+  els.btnConnect.disabled = true;
+  setConnectStatus('Connecting to signaling server…', 'warn');
+  loadConfig();
+
+  let ws;
+  try {
+    ws = new WebSocket(wsUrl());
+  } catch (err) {
+    els.btnConnect.disabled = false;
+    setConnectStatus('Unable to open WebSocket', 'err');
+    return;
+  }
+  state.ws = ws;
+
+  ws.onopen = () => {
+    if (state.ws !== ws) return;
+    state.wsReady = true;
+    try {
+      ws.send(JSON.stringify({ type: 'auth', role: 'client', token }));
+    } catch (err) {
+      /* ignore */
+    }
+  };
+
+  ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
+    handleSignal(ev.data);
+  };
+
+  ws.onerror = () => {
+    if (state.ws !== ws) return;
+    setConnectStatus('Signaling connection error', 'err');
+  };
+
+  ws.onclose = () => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    state.wsReady = false;
+    state.authed = false;
+    state.clientId = null;
+    els.btnConnect.disabled = false;
+    if (state.inSession) {
+      endSession('Signaling connection closed', false);
+    }
+    setConnectStatus('Signaling disconnected — reconnect to continue', 'err');
+    updateHosts([]);
+  };
+}
+
+function handleSignal(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch (err) {
+    return;
+  }
+  if (!msg || typeof msg.type !== 'string') return;
+
+  switch (msg.type) {
+    case 'auth_ok':
+      state.authed = true;
+      state.clientId = msg.clientId || null;
+      els.btnConnect.disabled = false;
+      els.btnConnect.textContent = 'Reconnect';
+      setConnectStatus('Connected to server', 'ok');
+      updateHosts(msg.hosts || []);
+      break;
+
+    case 'host_list':
+      updateHosts(msg.hosts || []);
+      break;
+
+    case 'offer':
+      handleOffer(msg);
+      break;
+
+    case 'answer':
+      handleAnswer(msg);
+      break;
+
+    case 'ice':
+      handleRemoteIce(msg);
+      break;
+
+    case 'host_disconnect':
+      if (state.inSession && msg.hostId === state.hostId) {
+        endSession('Host closed the session', false);
+      }
+      break;
+
+    case 'ws_pong':
+      break;
+
+    case 'error':
+      handleServerError(msg);
+      break;
+
+    default:
+      break;
+  }
+}
+
+function handleServerError(msg) {
+  const code = msg.code || 'error';
+  const text = msg.message || '';
+  if (code === 'unauthorized') {
+    state.authed = false;
+    state.clientId = null;
+    els.btnConnect.disabled = false;
+    updateHosts([]);
+    setConnectStatus('Unauthorized — invalid token', 'err');
+  }
+  showToast(`${code}: ${text || 'server error'}`, 'error', 3200);
+}
+
+/* =========================================================================
+ * Host discovery UI
+ * ========================================================================= */
+
+function renderHosts() {
+  els.hostCount.textContent = String(state.hosts.length);
+  const list = els.hostList;
+  if (!state.authed) {
+    list.innerHTML = '<div class="empty">Connect to the server to discover hosts.</div>';
+    return;
+  }
+  if (!state.hosts.length) {
+    list.innerHTML =
+      '<div class="empty">No hosts online yet.<br>Start CampusDesk Host on the Windows PC.</div>';
+    return;
+  }
+  list.innerHTML = '';
+  for (const host of state.hosts) {
+    const item = document.createElement('div');
+    item.className = 'host-item';
+
+    const info = document.createElement('div');
+    info.className = 'host-info';
+
+    const name = document.createElement('div');
+    name.className = 'host-name';
+    name.textContent = host.hostName || host.hostId;
+
+    const meta = document.createElement('div');
+    meta.className = 'host-meta';
+    const screen = host.screen || {};
+    const res =
+      screen.width && screen.height
+        ? `${screen.width}x${screen.height}`
+        : 'resolution unknown';
+    meta.textContent = `${host.hostId} · ${res}`;
+
+    info.appendChild(name);
+    info.appendChild(meta);
+
+    const btn = document.createElement('button');
+    btn.className = 'host-connect-btn';
+    btn.type = 'button';
+    btn.textContent = 'Connect';
+    btn.addEventListener('click', () => connectToHost(host));
+
+    item.appendChild(info);
+    item.appendChild(btn);
+    list.appendChild(item);
+  }
+}
+
+function updateHosts(hosts) {
+  state.hosts = Array.isArray(hosts) ? hosts : [];
+  renderHosts();
+  if (
+    state.inSession &&
+    state.hostId &&
+    !state.hosts.some((h) => h.hostId === state.hostId)
+  ) {
+    endSession('Host went offline', false);
+  }
+}
+
+/* =========================================================================
+ * Session lifecycle
+ * ========================================================================= */
+
+function connectToHost(host) {
+  if (!state.authed) {
+    showToast('Not connected to server', 'error');
+    return;
+  }
+  if (state.inSession) {
+    endSession('', true);
+  }
+
+  state.hostId = host.hostId;
+  state.hostName = host.hostName || host.hostId;
+  state.media =
+    host.screen && host.screen.width && host.screen.height
+      ? { w: host.screen.width, h: host.screen.height }
+      : { w: 0, h: 0 };
+  state.inSession = true;
+  state.rtt = null;
+  state.fps = 0;
+  state.kbps = 0;
+  state.encoder = '';
+  state.statFps = 0;
+  state.statKbps = 0;
+  state.codecName = '';
+  state.pairInfo = null;
+  state.statsPrev = null;
+  state.pendingCandidates = [];
+
+  els.overlay.classList.add('hidden');
+  els.stage.classList.remove('hidden');
+  els.clipBanner.classList.add('hidden');
+  els.placeholder.classList.remove('hidden');
+  els.placeholderText.textContent = `Connecting to ${state.hostName}…`;
+  els.remoteVideo.srcObject = null;
+  els.hudTitle.textContent = state.hostName;
+  setHudConn('connecting');
+  updateHud();
+
+  if (!state.configLoaded) loadConfig();
+  sendSignal({ type: 'connect', hostId: host.hostId });
+
+  setTimeout(() => {
+    try {
+      els.inputLayer.focus({ preventScroll: true });
+    } catch (err) {
+      /* ignore */
+    }
+  }, 60);
+}
+
+function closePeer() {
+  const pc = state.pc;
+  const mdc = state.mouseDC;
+  const cdc = state.ctrlDC;
+  state.pc = null;
+  state.mouseDC = null;
+  state.ctrlDC = null;
+  state.pendingCandidates = [];
+  stopTimers();
+
+  for (const dc of [mdc, cdc]) {
+    if (!dc) continue;
+    try {
+      dc.onmessage = null;
+      dc.onopen = null;
+      dc.onclose = null;
+      dc.onerror = null;
+      dc.close();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  if (pc) {
+    try {
+      pc.ontrack = null;
+      pc.ondatachannel = null;
+      pc.onicecandidate = null;
+      pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
+      pc.close();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  moveQueue.abs = null;
+  moveQueue.relDx = 0;
+  moveQueue.relDy = 0;
+  pressedButtons.clear();
+}
+
+function endSession(reason, notifyServer = true) {
+  if (!state.inSession && !state.pc) return;
+
+  sendControl({ t: 'reset' });
+  if (notifyServer && state.hostId) {
+    sendSignal({ type: 'disconnect', hostId: state.hostId });
+  }
+  closePeer();
+  clearStickyModifiers(false);
+
+  state.inSession = false;
+  state.hostId = null;
+  state.hostName = '';
+  state.rtt = null;
+  state.fps = 0;
+  state.kbps = 0;
+  state.encoder = '';
+  state.statFps = 0;
+  state.statKbps = 0;
+  state.codecName = '';
+  state.pairInfo = null;
+  state.statsPrev = null;
+
+  els.remoteVideo.srcObject = null;
+  els.stage.classList.add('hidden');
+  toggleShortcuts(false);
+  els.clipBanner.classList.add('hidden');
+  els.overlay.classList.remove('hidden');
+  els.hudTitle.textContent = 'CampusDesk';
+  renderHosts();
+  updateHud();
+  if (reason) showToast(reason);
+}
+
+/* =========================================================================
+ * WebRTC peer connection (Host-initiated offer)
+ * ========================================================================= */
+
+function setupDataChannel(channel) {
+  const name = channel.label;
+  if (name === 'mouse-move') {
+    state.mouseDC = channel;
+    channel.onclose = () => {
+      if (state.mouseDC === channel) state.mouseDC = null;
+    };
+    channel.onerror = () => {};
+  } else if (name === 'control') {
+    state.ctrlDC = channel;
+    channel.onmessage = (ev) => handleControlMessage(ev.data);
+    channel.onerror = () => {};
+    channel.onclose = () => {
+      if (state.ctrlDC === channel) state.ctrlDC = null;
+    };
+    const onOpen = () => {
+      if (state.ctrlDC !== channel) return;
+      sendControl({ t: 'kf' });
+      sendControl({ t: 'ping', ts: Date.now() });
+      startTimers();
+      setHudConn('connected');
+      els.placeholder.classList.add('hidden');
+    };
+    channel.onopen = onOpen;
+    if (channel.readyState === 'open') onOpen();
+  }
+}
+
+async function handleOffer(msg) {
+  if (!state.inSession || msg.hostId !== state.hostId) return;
+  if (typeof msg.sdp !== 'string') return;
+
+  if (!state.configLoaded) {
+    await loadConfig();
+  }
+
+  if (state.pc) closePeer();
+
+  const hostId = msg.hostId;
+  let pc;
+  try {
+    pc = new RTCPeerConnection({ iceServers: state.iceServers });
+  } catch (err) {
+    showToast('RTCPeerConnection unavailable', 'error');
+    return;
+  }
+  state.pc = pc;
+  state.pendingCandidates = [];
+
+  pc.ontrack = (ev) => {
+    if (state.pc !== pc) return;
+    const stream =
+      ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+    els.remoteVideo.srcObject = stream;
+    els.placeholder.classList.add('hidden');
+    const p = els.remoteVideo.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+    setTimeout(() => {
+      if (state.pc === pc && !els.remoteVideo.videoWidth) {
+        sendControl({ t: 'kf' });
+      }
+    }, 600);
+  };
+
+  pc.ondatachannel = (ev) => {
+    if (state.pc === pc) setupDataChannel(ev.channel);
+  };
+
+  pc.onicecandidate = (ev) => {
+    if (state.pc !== pc) return;
+    if (ev.candidate && ev.candidate.candidate) {
+      const c = ev.candidate;
+      const mid =
+        c.sdpMid != null
+          ? c.sdpMid
+          : c.sdpMLineIndex != null
+            ? String(c.sdpMLineIndex)
+            : '0';
+      sendSignal({
+        type: 'ice',
+        hostId,
+        candidate: c.candidate,
+        mid,
+      });
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (state.pc !== pc) return;
+    const st = pc.connectionState;
+    setHudConn(st);
+    if (st === 'failed') {
+      showToast('Peer connection failed', 'error', 3500);
+    }
+  };
+
+  try {
+    await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+    if (state.pc !== pc) return;
+
+    const queued = state.pendingCandidates;
+    state.pendingCandidates = [];
+    for (const cand of queued) {
+      try {
+        await pc.addIceCandidate(cand);
+      } catch (err) {
+        /* ignore stale candidate */
+      }
+    }
+
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    if (state.pc !== pc) return;
+    sendSignal({
+      type: 'answer',
+      hostId,
+      sdp: pc.localDescription ? pc.localDescription.sdp : answer.sdp,
+    });
+  } catch (err) {
+    console.error('WebRTC negotiation failed', err);
+    showToast('WebRTC negotiation failed: ' + (err && err.message ? err.message : err), 'error', 4000);
+  }
+}
+
+async function handleAnswer(msg) {
+  const pc = state.pc;
+  if (!pc || msg.hostId !== state.hostId) return;
+  if (pc.signalingState !== 'have-local-offer') return;
+  try {
+    await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+  } catch (err) {
+    console.warn('setRemoteDescription(answer) failed', err);
+  }
+}
+
+function handleRemoteIce(msg) {
+  const pc = state.pc;
+  if (!pc || msg.hostId !== state.hostId) return;
+  if (!msg.candidate) return;
+  const mid = msg.mid != null ? String(msg.mid) : '0';
+  const candidate = {
+    candidate: msg.candidate,
+    sdpMid: mid,
+    sdpMLineIndex: null,
+  };
+  if (!pc.remoteDescription) {
+    state.pendingCandidates.push(candidate);
+    return;
+  }
+  pc.addIceCandidate(candidate).catch(() => {});
+}
+
+function handleControlMessage(data) {
+  if (typeof data !== 'string') return;
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch (err) {
+    return;
+  }
+  if (!msg || typeof msg.t !== 'string') return;
+
+  switch (msg.t) {
+    case 'pong':
+      if (typeof msg.ts === 'number') {
+        state.rtt = Math.max(0, Date.now() - msg.ts);
+      }
+      if (typeof msg.fps === 'number') state.fps = msg.fps;
+      if (typeof msg.kbps === 'number') state.kbps = msg.kbps;
+      if (typeof msg.encoder === 'string') state.encoder = msg.encoder;
+      updateHud();
+      break;
+
+    case 'meta':
+      if (msg.w > 0 && msg.h > 0) {
+        state.media = { w: msg.w, h: msg.h };
+      }
+      break;
+
+    case 'clip':
+      if (typeof msg.text === 'string') handleRemoteClip(msg.text);
+      break;
+
+    default:
+      break;
+  }
+}
+
+/* =========================================================================
+ * DataChannel senders
+ * ========================================================================= */
+
+function sendControl(obj) {
+  const dc = state.ctrlDC;
+  if (dc && dc.readyState === 'open') {
+    try {
+      dc.send(JSON.stringify(obj));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function sendMouse(obj) {
+  const dc = state.mouseDC;
+  if (dc && dc.readyState === 'open') {
+    try {
+      dc.send(JSON.stringify(obj));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+const moveQueue = {
+  abs: null,
+  relDx: 0,
+  relDy: 0,
+  scheduled: false,
+};
+let lastFlushTime = 0;
+
+function scheduleFlush() {
+  if (moveQueue.scheduled) return;
+  moveQueue.scheduled = true;
+  requestAnimationFrame(flushMoves);
+}
+
+function queueAbsMove(x, y) {
+  moveQueue.abs = { x, y };
+  scheduleFlush();
+}
+
+function queueRelMove(dx, dy) {
+  moveQueue.relDx += dx;
+  moveQueue.relDy += dy;
+  scheduleFlush();
+}
+
+function flushMoves(ts) {
+  moveQueue.scheduled = false;
+  const now = typeof ts === 'number' ? ts : performance.now();
+  if (lastFlushTime && now - lastFlushTime < 8) {
+    // Cap at roughly 120Hz even if rAF fires faster
+    scheduleFlush();
+    return;
+  }
+  lastFlushTime = now;
+
+  const mouseOpen =
+    state.mouseDC && state.mouseDC.readyState === 'open';
+
+  if (moveQueue.abs) {
+    if (mouseOpen) {
+      const { x, y } = moveQueue.abs;
+      moveQueue.abs = null;
+      sendMouse({ t: 'mm', x: round4(x), y: round4(y) });
+    } else {
+      moveQueue.abs = null;
+    }
+  }
+
+  if (!mouseOpen) {
+    moveQueue.relDx = 0;
+    moveQueue.relDy = 0;
+    return;
+  }
+
+  if (moveQueue.relDx || moveQueue.relDy) {
+    const dx = Math.round(moveQueue.relDx);
+    const dy = Math.round(moveQueue.relDy);
+    moveQueue.relDx -= dx;
+    moveQueue.relDy -= dy;
+    if (dx || dy) sendMouse({ t: 'mr', dx, dy });
+  }
+}
+
+/* =========================================================================
+ * HUD & statistics
+ * ========================================================================= */
+
+function startTimers() {
+  stopTimers();
+  state.pingTimer = setInterval(() => {
+    if (state.inSession) sendControl({ t: 'ping', ts: Date.now() });
+  }, 1000);
+  state.statsTimer = setInterval(() => {
+    collectStats();
+  }, 1000);
+  updateHud();
+}
+
+function stopTimers() {
+  if (state.pingTimer) {
+    clearInterval(state.pingTimer);
+    state.pingTimer = null;
+  }
+  if (state.statsTimer) {
+    clearInterval(state.statsTimer);
+    state.statsTimer = null;
+  }
+}
+
+function classifyRoute() {
+  const info = state.pairInfo;
+  if (!info || !info.local || !info.remote) return '—';
+  const lt = info.local.candidateType || '';
+  const rt = info.remote.candidateType || '';
+  if (lt === 'relay' || rt === 'relay') return 'Relay (TURN)';
+  if (
+    lt === 'srflx' ||
+    lt === 'prflx' ||
+    rt === 'srflx' ||
+    rt === 'prflx'
+  ) {
+    return 'STUN (P2P)';
+  }
+  if (lt === 'host' && rt === 'host') return 'Direct LAN Host';
+  return `${lt || '?'} → ${rt || '?'}`;
+}
+
+function updateHud() {
+  els.hudIce.textContent = classifyRoute();
+  els.hudRtt.textContent =
+    state.rtt == null ? '—' : `${Math.round(state.rtt)} ms`;
+  const fps = state.fps || state.statFps;
+  els.hudFps.textContent = fps ? `${Math.round(fps)} fps` : '—';
+  const kbps = state.kbps || state.statKbps;
+  els.hudKbps.textContent = kbps ? `${Math.round(kbps)} kbps` : '—';
+  const enc = state.encoder || state.codecName;
+  els.hudEncoder.textContent = enc || '—';
+  const modeLabel = state.touchMode === 'trackpad' ? 'Trackpad' : 'Direct';
+  els.hudMode.textContent = modeLabel;
+  els.btnMode.textContent = `Mode: ${modeLabel}`;
+}
+
+async function collectStats() {
+  const pc = state.pc;
+  if (!pc) return;
+  let report;
+  try {
+    report = await pc.getStats();
+  } catch (err) {
+    return;
+  }
+  if (state.pc !== pc) return;
+
+  const byId = new Map();
+  let inbound = null;
+  let transport = null;
+  report.forEach((r) => {
+    byId.set(r.id, r);
+    if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+      inbound = r;
+    } else if (r.type === 'transport') {
+      transport = r;
+    }
+  });
+
+  if (inbound) {
+    if (inbound.codecId && byId.has(inbound.codecId)) {
+      const codec = byId.get(inbound.codecId);
+      if (codec && codec.mimeType) {
+        state.codecName = codec.mimeType.replace('video/', '').toUpperCase();
+      }
+    }
+
+    const now = performance.now();
+    if (typeof inbound.bytesReceived === 'number') {
+      if (state.statsPrev && state.statsPrev.bytes != null) {
+        const dt = (now - state.statsPrev.time) / 1000;
+        if (dt > 0.2) {
+          const dBytes = inbound.bytesReceived - state.statsPrev.bytes;
+          state.statKbps = Math.max(0, Math.round((dBytes * 8) / dt / 1000));
+          if (
+            typeof inbound.framesPerSecond !== 'number' &&
+            typeof inbound.framesDecoded === 'number' &&
+            state.statsPrev.frames != null
+          ) {
+            const dFrames = inbound.framesDecoded - state.statsPrev.frames;
+            state.statFps = Math.max(0, Math.round(dFrames / dt));
+          }
+        }
+      }
+      state.statsPrev = {
+        time: now,
+        bytes: inbound.bytesReceived,
+        frames: inbound.framesDecoded,
+      };
+    }
+    if (typeof inbound.framesPerSecond === 'number') {
+      state.statFps = Math.round(inbound.framesPerSecond);
+    }
+  }
+
+  let pair = null;
+  const selectedPairId =
+    transport && transport.selectedCandidatePairId
+      ? transport.selectedCandidatePairId
+      : null;
+  report.forEach((r) => {
+    if (
+      r.type === 'candidate-pair' &&
+      r.state === 'succeeded' &&
+      (r.nominated || (selectedPairId && r.id === selectedPairId))
+    ) {
+      pair = r;
+    }
+  });
+  if (!pair) {
+    report.forEach((r) => {
+      if (!pair && r.type === 'candidate-pair' && r.state === 'succeeded') {
+        pair = r;
+      }
+    });
+  }
+  if (pair) {
+    state.pairInfo = {
+      local: byId.get(pair.localCandidateId) || null,
+      remote: byId.get(pair.remoteCandidateId) || null,
+    };
+  }
+
+  updateHud();
+}
+
+/* =========================================================================
+ * Coordinate mapping (object-fit: contain aware)
+ * ========================================================================= */
+
+function getRenderedVideoRect() {
+  const layerRect = els.inputLayer.getBoundingClientRect();
+  let vw = els.remoteVideo.videoWidth || state.media.w || 0;
+  let vh = els.remoteVideo.videoHeight || state.media.h || 0;
+  if (!vw || !vh) {
+    vw = 16;
+    vh = 9;
+  }
+  const cw = layerRect.width;
+  const ch = layerRect.height;
+  if (!cw || !ch) return null;
+  const scale = Math.min(cw / vw, ch / vh);
+  const rw = vw * scale;
+  const rh = vh * scale;
+  return {
+    left: layerRect.left + (cw - rw) / 2,
+    top: layerRect.top + (ch - rh) / 2,
+    width: rw,
+    height: rh,
+  };
+}
+
+function clientToNormalized(clientX, clientY) {
+  const rect = getRenderedVideoRect();
+  if (!rect) return { x: 0.5, y: 0.5 };
+  return {
+    x: clamp01((clientX - rect.left) / rect.width),
+    y: clamp01((clientY - rect.top) / rect.height),
+  };
+}
+
+/* =========================================================================
+ * Mouse / wheel keyboard handling (Windows laptop browser)
+ * ========================================================================= */
+
+const pressedButtons = new Set();
+
+function mapMouseButton(button) {
+  if (button === 0) return 0;
+  if (button === 1) return 1;
+  if (button === 2) return 2;
+  return null;
+}
+
+function normalizeWheelDelta(delta, deltaMode) {
+  if (deltaMode === 1) return delta * 40;
+  if (deltaMode === 2) return delta * 800;
+  return delta;
+}
+
+function onWheel(e) {
+  if (!state.inSession) return;
+  e.preventDefault();
+  const dx = Math.round(normalizeWheelDelta(e.deltaX || 0, e.deltaMode));
+  let dy = Math.round(normalizeWheelDelta(e.deltaY || 0, e.deltaMode));
+  // DOM deltaY > 0 = scroll down; Win32 wheel delta is +120 for scroll up.
+  dy = -dy;
+  if (!dx && !dy) return;
+  sendControl({ t: 'mw', dx, dy });
+}
+
+function onPointerDown(e) {
+  if (!state.inSession) return;
+  els.inputLayer.focus({ preventScroll: true });
+
+  if (e.pointerType === 'touch') {
+    e.preventDefault();
+    handleTouchDown(e);
+    return;
+  }
+
+  e.preventDefault();
+  try {
+    els.inputLayer.setPointerCapture(e.pointerId);
+  } catch (err) {
+    /* ignore */
+  }
+  const { x, y } = clientToNormalized(e.clientX, e.clientY);
+  queueAbsMove(x, y);
+  const btn = mapMouseButton(e.button);
+  if (btn != null) {
+    pressedButtons.add(e.button);
+    sendControl({ t: 'mb', b: btn, d: 1, x: round4(x), y: round4(y) });
+  }
+}
+
+function onPointerMove(e) {
+  if (!state.inSession) return;
+  if (e.pointerType === 'touch') {
+    e.preventDefault();
+    handleTouchMove(e);
+    return;
+  }
+  const { x, y } = clientToNormalized(e.clientX, e.clientY);
+  queueAbsMove(x, y);
+}
+
+function onPointerUp(e) {
+  if (e.pointerType === 'touch') {
+    e.preventDefault();
+    handleTouchUp(e);
+    return;
+  }
+  try {
+    els.inputLayer.releasePointerCapture(e.pointerId);
+  } catch (err) {
+    /* ignore */
+  }
+  const btn = mapMouseButton(e.button);
+  if (btn != null && pressedButtons.has(e.button)) {
+    e.preventDefault();
+    pressedButtons.delete(e.button);
+    const { x, y } = clientToNormalized(e.clientX, e.clientY);
+    queueAbsMove(x, y);
+    sendControl({ t: 'mb', b: btn, d: 0 });
+  }
+}
+
+/* ---------- Keyboard ---------- */
+
+const VK_MAP = {
+  Escape: 27,
+  Tab: 9,
+  Enter: 13,
+  NumpadEnter: 13,
+  Backspace: 8,
+  Delete: 46,
+  Insert: 45,
+  Home: 36,
+  End: 35,
+  PageUp: 33,
+  PageDown: 34,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Space: 32,
+  CapsLock: 20,
+  ShiftLeft: 160,
+  ShiftRight: 161,
+  ControlLeft: 162,
+  ControlRight: 163,
+  AltLeft: 164,
+  AltRight: 165,
+  MetaLeft: 91,
+  MetaRight: 92,
+  ContextMenu: 93,
+  Minus: 189,
+  Equal: 187,
+  BracketLeft: 219,
+  BracketRight: 221,
+  Backslash: 220,
+  Semicolon: 186,
+  Quote: 222,
+  Backquote: 192,
+  Comma: 188,
+  Period: 190,
+  Slash: 191,
+  NumpadMultiply: 106,
+  NumpadAdd: 107,
+  NumpadSubtract: 109,
+  NumpadDecimal: 110,
+  NumpadDivide: 111,
+};
+for (let i = 0; i < 26; i++) {
+  VK_MAP['Key' + String.fromCharCode(65 + i)] = 65 + i;
+}
+for (let i = 0; i < 10; i++) {
+  VK_MAP['Digit' + i] = 48 + i;
+  VK_MAP['Numpad' + i] = 96 + i;
+}
+for (let i = 1; i <= 12; i++) {
+  VK_MAP['F' + i] = 111 + i;
+}
+
+function codeToVk(code, fallback) {
+  if (code && VK_MAP[code] != null) return VK_MAP[code];
+  if (fallback && fallback !== 229) return fallback;
+  return 0;
+}
+
+function isEditableTarget(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable === true
+  );
+}
+
+function onKeyDown(e) {
+  if (!state.inSession || isEditableTarget(e.target)) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  const code = e.code || e.key || '';
+  if (!code) return;
+  const vk = codeToVk(code, e.keyCode);
+  sendControl({ t: 'kb', code, vk, d: 1 });
+}
+
+function onKeyUp(e) {
+  if (!state.inSession || isEditableTarget(e.target)) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  const code = e.code || e.key || '';
+  if (!code) return;
+  const vk = codeToVk(code, e.keyCode);
+  sendControl({ t: 'kb', code, vk, d: 0 });
+}
+
+/* =========================================================================
+ * Touch handling (Trackpad + Direct modes)
+ * ========================================================================= */
+
+const touch = {
+  pointers: new Map(),
+  mode: 'idle', // idle | single | scroll | scroll-wait | drag | direct
+  startT: 0,
+  moved: 0,
+  scrollMoved: 0,
+  centroid: null,
+  lastTapEnd: 0,
+  pendingDrag: false,
+  dragTimer: null,
+  directId: null,
+};
+
+function twoFingerCentroid() {
+  const pts = [];
+  for (const p of touch.pointers.values()) {
+    pts.push(p);
+    if (pts.length === 2) break;
+  }
+  if (pts.length < 2) return null;
+  return { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+}
+
+function cancelDragTimer() {
+  if (touch.dragTimer) {
+    clearTimeout(touch.dragTimer);
+    touch.dragTimer = null;
+  }
+}
+
+function handleTouchDown(e) {
+  const now = performance.now();
+  const prevCount = touch.pointers.size;
+  touch.pointers.set(e.pointerId, {
+    x: e.clientX,
+    y: e.clientY,
+    startX: e.clientX,
+    startY: e.clientY,
+    startT: now,
+  });
+  try {
+    els.inputLayer.setPointerCapture(e.pointerId);
+  } catch (err) {
+    /* ignore */
+  }
+
+  if (state.touchMode === 'direct') {
+    if (prevCount === 0) {
+      touch.mode = 'direct';
+      touch.directId = e.pointerId;
+      const { x, y } = clientToNormalized(e.clientX, e.clientY);
+      queueAbsMove(x, y);
+      sendControl({ t: 'mb', b: 0, d: 1, x: round4(x), y: round4(y) });
+    }
+    return;
+  }
+
+  // Trackpad mode
+  if (prevCount === 0 && touch.pendingDrag && now - touch.lastTapEnd <= DOUBLE_TAP_MS) {
+    // Double-tap-and-hold: start left-button drag
+    cancelDragTimer();
+    touch.pendingDrag = false;
+    touch.mode = 'drag';
+    touch.moved = 0;
+    sendControl({ t: 'mb', b: 0, d: 1 });
+    return;
+  }
+
+  if (touch.pointers.size === 1) {
+    touch.mode = 'single';
+    touch.moved = 0;
+    touch.startT = now;
+  } else if (touch.pointers.size === 2) {
+    if (touch.mode === 'drag') return; // ignore extra finger during drag
+    touch.mode = 'scroll';
+    touch.startT = now;
+    touch.scrollMoved = 0;
+    touch.centroid = twoFingerCentroid();
+    touch.pendingDrag = false;
+    cancelDragTimer();
+  }
+}
+
+function handleTouchMove(e) {
+  const p = touch.pointers.get(e.pointerId);
+  if (!p) return;
+  const prevX = p.x;
+  const prevY = p.y;
+  p.x = e.clientX;
+  p.y = e.clientY;
+
+  if (state.touchMode === 'direct') {
+    if (touch.mode === 'direct' && e.pointerId === touch.directId) {
+      const { x, y } = clientToNormalized(e.clientX, e.clientY);
+      queueAbsMove(x, y);
+    }
+    return;
+  }
+
+  if (touch.mode === 'single' || touch.mode === 'drag') {
+    const dx = e.clientX - prevX;
+    const dy = e.clientY - prevY;
+    if (!dx && !dy) return;
+    touch.moved += Math.hypot(dx, dy);
+    queueRelMove(dx * TRACKPAD_SENSITIVITY, dy * TRACKPAD_SENSITIVITY);
+    return;
+  }
+
+  if (touch.mode === 'scroll') {
+    const c = twoFingerCentroid();
+    if (c && touch.centroid) {
+      const dx = c.x - touch.centroid.x;
+      const dy = c.y - touch.centroid.y;
+      if (dx || dy) {
+        touch.scrollMoved += Math.hypot(dx, dy);
+        // Natural touch scrolling: finger down => wheel up (+)
+        sendControl({
+          t: 'mw',
+          dx: Math.round(dx * 1.5),
+          dy: Math.round(dy * 1.5),
+        });
+      }
+    }
+    touch.centroid = c;
+  }
+}
+
+function handleTouchUp(e) {
+  const p = touch.pointers.get(e.pointerId);
+  if (!p) return;
+  touch.pointers.delete(e.pointerId);
+  const now = performance.now();
+  const isCancel = e.type === 'pointercancel';
+
+  if (state.touchMode === 'direct') {
+    if (touch.mode === 'direct' && e.pointerId === touch.directId) {
+      if (!isCancel) {
+        const { x, y } = clientToNormalized(e.clientX, e.clientY);
+        queueAbsMove(x, y);
+      }
+      sendControl({ t: 'mb', b: 0, d: 0 });
+      touch.mode = 'idle';
+      touch.directId = null;
+    }
+    return;
+  }
+
+  if (touch.mode === 'drag') {
+    if (touch.pointers.size === 0) {
+      sendControl({ t: 'mb', b: 0, d: 0 });
+      touch.mode = 'idle';
+      touch.pendingDrag = false;
+      cancelDragTimer();
+    }
+    return;
+  }
+
+  if (touch.mode === 'single') {
+    if (touch.pointers.size === 0) {
+      const dur = now - p.startT;
+      if (!isCancel && dur <= TAP_MAX_MS && touch.moved <= TAP_MAX_MOVE) {
+        // Single-finger tap -> left click
+        sendControl({ t: 'mb', b: 0, d: 1 });
+        sendControl({ t: 'mb', b: 0, d: 0 });
+        touch.lastTapEnd = now;
+        touch.pendingDrag = true;
+        cancelDragTimer();
+        touch.dragTimer = setTimeout(() => {
+          touch.pendingDrag = false;
+          touch.dragTimer = null;
+        }, DOUBLE_TAP_MS);
+      }
+      touch.mode = 'idle';
+    }
+    return;
+  }
+
+  if (touch.mode === 'scroll') {
+    if (touch.pointers.size === 0) {
+      const dur = now - touch.startT;
+      if (!isCancel && dur <= TAP_MAX_MS && touch.scrollMoved <= TAP_MAX_MOVE) {
+        // Two-finger tap -> right click
+        sendControl({ t: 'mb', b: 2, d: 1 });
+        sendControl({ t: 'mb', b: 2, d: 0 });
+      }
+      touch.mode = 'idle';
+      touch.centroid = null;
+      touch.pendingDrag = false;
+      cancelDragTimer();
+    } else if (touch.pointers.size === 1) {
+      // One finger lifted mid-scroll; wait until all fingers are up
+      touch.mode = 'scroll-wait';
+      touch.centroid = null;
+    }
+    return;
+  }
+
+  if (touch.mode === 'scroll-wait' && touch.pointers.size === 0) {
+    touch.mode = 'idle';
+  }
+}
+
+/* =========================================================================
+ * Shortcut bar (iPad coding productivity)
+ * ========================================================================= */
+
+const MOD_KEYS = {
+  ctrl: { code: 'ControlLeft', vk: 162 },
+  alt: { code: 'AltLeft', vk: 164 },
+  shift: { code: 'ShiftLeft', vk: 160 },
+  win: { code: 'MetaLeft', vk: 91 },
+};
+
+const COMBO_KEYS = {
+  c: { code: 'KeyC', vk: 67 },
+  v: { code: 'KeyV', vk: 86 },
+  s: { code: 'KeyS', vk: 83 },
+  z: { code: 'KeyZ', vk: 90 },
+  x: { code: 'KeyX', vk: 88 },
+  a: { code: 'KeyA', vk: 65 },
+  tab: { code: 'Tab', vk: 9 },
+};
+
+function flashButton(btn) {
+  btn.classList.add('flash');
+  setTimeout(() => btn.classList.remove('flash'), 130);
+}
+
+function clearStickyModifiers(sendUp) {
+  if (sendUp) {
+    for (const mod of state.stickyMods) {
+      const info = MOD_KEYS[mod];
+      if (info) sendControl({ t: 'kb', code: info.code, vk: info.vk, d: 0 });
+    }
+  }
+  state.stickyMods.clear();
+  document
+    .querySelectorAll('.mod-btn.active')
+    .forEach((b) => b.classList.remove('active'));
+}
+
+function toggleShortcuts(show) {
+  const panel = els.shortcutPanel;
+  const willShow =
+    show == null ? panel.classList.contains('hidden') : Boolean(show);
+  if (willShow) {
+    panel.classList.remove('hidden');
+    els.btnShortcutsToggle.classList.add('active');
+  } else {
+    panel.classList.add('hidden');
+    els.btnShortcutsToggle.classList.remove('active');
+  }
+}
+
+function sendTextInput() {
+  const text = els.textInput.value;
+  if (!text || !state.inSession) return;
+  sendControl({ t: 'text', s: text });
+  els.textInput.value = '';
+}
+
+/* ---------- Clipboard ---------- */
+
+function pushClipboardText(text) {
+  if (!text) {
+    showToast('Nothing to send');
+    return;
+  }
+  if (!state.inSession) return;
+  if (sendControl({ t: 'clip', text })) {
+    showToast('Clipboard sent to host', 'ok');
+  }
+}
+
+let clipBannerTimer = null;
+
+async function handleRemoteClip(text) {
+  if (typeof text !== 'string' || !text) return;
+  state.lastClip = text;
+  const preview = text.length > 140 ? text.slice(0, 140) + '…' : text;
+  els.clipBannerText.textContent = preview;
+  els.clipBanner.classList.remove('hidden');
+  clearTimeout(clipBannerTimer);
+  clipBannerTimer = setTimeout(() => {
+    els.clipBanner.classList.add('hidden');
+  }, 15000);
+
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast('Remote clipboard copied', 'ok');
+      return;
+    }
+  } catch (err) {
+    /* Safari requires a user gesture; fall back to the Copy banner button */
+  }
+  showToast('Clipboard received — tap Copy to save', 'ok', 3500);
+}
+
+/* =========================================================================
+ * Event wiring
+ * ========================================================================= */
+
+function wireEvents() {
+  /* Overlay */
+  els.btnConnect.addEventListener('click', connectToServer);
+  els.tokenInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      connectToServer();
+    }
+  });
+  els.btnTokenToggle.addEventListener('click', () => {
+    const isPassword = els.tokenInput.type === 'password';
+    els.tokenInput.type = isPassword ? 'text' : 'password';
+    els.btnTokenToggle.textContent = isPassword ? 'Hide' : 'Show';
+  });
+
+  /* Remote input layer */
+  els.inputLayer.addEventListener('pointerdown', onPointerDown);
+  els.inputLayer.addEventListener('pointermove', onPointerMove);
+  els.inputLayer.addEventListener('pointerup', onPointerUp);
+  els.inputLayer.addEventListener('pointercancel', onPointerUp);
+  els.inputLayer.addEventListener('contextmenu', (e) => e.preventDefault());
+  els.inputLayer.addEventListener('wheel', onWheel, { passive: false });
+  els.inputLayer.addEventListener('dblclick', (e) => e.preventDefault());
+
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('keyup', onKeyUp, true);
+
+  window.addEventListener('blur', () => {
+    if (state.inSession) {
+      sendControl({ t: 'reset' });
+      clearStickyModifiers(false);
+      pressedButtons.clear();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.inSession) {
+      sendControl({ t: 'reset' });
+      clearStickyModifiers(false);
+      pressedButtons.clear();
+    }
+  });
+
+  /* HUD controls */
+  els.btnHudToggle.addEventListener('click', () => {
+    els.hud.classList.toggle('collapsed');
+  });
+  els.btnMode.addEventListener('click', () => {
+    state.touchMode = state.touchMode === 'trackpad' ? 'direct' : 'trackpad';
+    touch.mode = 'idle';
+    touch.pointers.clear();
+    updateHud();
+    showToast(
+      state.touchMode === 'trackpad' ? 'Trackpad mode' : 'Direct touch mode'
+    );
+    els.btnMode.blur();
+  });
+  els.btnKeyframe.addEventListener('click', () => {
+    if (sendControl({ t: 'kf' })) showToast('Keyframe requested', 'ok', 1200);
+    els.btnKeyframe.blur();
+  });
+  els.btnFullscreen.addEventListener('click', () => {
+    toggleFullscreen();
+    els.btnFullscreen.blur();
+  });
+  els.btnShortcutsToggle.addEventListener('click', () => {
+    toggleShortcuts();
+    els.btnShortcutsToggle.blur();
+  });
+  els.btnShortcutsHide.addEventListener('click', () => {
+    toggleShortcuts(false);
+  });
+  els.btnDisconnect.addEventListener('click', () => {
+    endSession('Disconnected', true);
+  });
+
+  /* Clipboard banner */
+  els.btnClipCopy.addEventListener('click', async () => {
+    const text = state.lastClip || els.clipBannerText.textContent || '';
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Copied to clipboard', 'ok');
+      els.clipBanner.classList.add('hidden');
+    } catch (err) {
+      showToast('Copy blocked — long-press the text to copy', 'error');
+    }
+  });
+  els.btnClipDismiss.addEventListener('click', () => {
+    els.clipBanner.classList.add('hidden');
+  });
+
+  /* Modifier toggles */
+  document.querySelectorAll('.mod-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.inSession) return;
+      const mod = btn.dataset.mod;
+      const info = MOD_KEYS[mod];
+      if (!info) return;
+      if (state.stickyMods.has(mod)) {
+        state.stickyMods.delete(mod);
+        sendControl({ t: 'kb', code: info.code, vk: info.vk, d: 0 });
+        btn.classList.remove('active');
+      } else {
+        state.stickyMods.add(mod);
+        sendControl({ t: 'kb', code: info.code, vk: info.vk, d: 1 });
+        btn.classList.add('active');
+      }
+      btn.blur();
+    });
+  });
+
+  /* Quick keys */
+  document.querySelectorAll('.key-btn[data-code]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.inSession) return;
+      const code = btn.dataset.code;
+      const vk = codeToVk(code);
+      sendControl({ t: 'kb', code, vk, d: 1 });
+      sendControl({ t: 'kb', code, vk, d: 0 });
+      flashButton(btn);
+      btn.blur();
+    });
+  });
+
+  /* Quick combos */
+  document.querySelectorAll('.combo-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.inSession) return;
+      const parts = (btn.dataset.combo || '').split('+').filter(Boolean);
+      if (!parts.length) return;
+      const keyName = parts.pop();
+      const key =
+        COMBO_KEYS[keyName] || {
+          code: 'Key' + keyName.toUpperCase(),
+          vk: keyName.toUpperCase().charCodeAt(0),
+        };
+      const mods = parts
+        .map((p) => {
+          const info = MOD_KEYS[p];
+          return info ? { name: p, ...info } : null;
+        })
+        .filter(Boolean);
+      // Sticky modifiers are already held down on the host; only chord the rest.
+      const tempMods = mods.filter((m) => !state.stickyMods.has(m.name));
+      for (const m of tempMods) {
+        sendControl({ t: 'kb', code: m.code, vk: m.vk, d: 1 });
+      }
+      sendControl({ t: 'kb', code: key.code, vk: key.vk, d: 1 });
+      sendControl({ t: 'kb', code: key.code, vk: key.vk, d: 0 });
+      for (const m of tempMods.slice().reverse()) {
+        sendControl({ t: 'kb', code: m.code, vk: m.vk, d: 0 });
+      }
+      flashButton(btn);
+      btn.blur();
+    });
+  });
+
+  /* Soft keyboard / IME input */
+  els.btnTextSend.addEventListener('click', () => {
+    sendTextInput();
+    els.btnTextSend.blur();
+  });
+  els.textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      sendTextInput();
+    }
+  });
+
+  /* Clipboard push */
+  els.btnClipSend.addEventListener('click', () => {
+    pushClipboardText(els.clipInput.value);
+    els.clipInput.value = '';
+    els.btnClipSend.blur();
+  });
+  els.clipInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      pushClipboardText(els.clipInput.value);
+      els.clipInput.value = '';
+    }
+  });
+  els.btnClipRead.addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.readText) {
+        throw new Error('unsupported');
+      }
+      const text = await navigator.clipboard.readText();
+      els.clipInput.value = text || '';
+      if (text) {
+        pushClipboardText(text);
+        els.clipInput.value = '';
+      } else {
+        showToast('Local clipboard is empty');
+      }
+    } catch (err) {
+      showToast('Clipboard read blocked — paste manually', 'error');
+      els.clipInput.focus();
+    }
+    els.btnClipRead.blur();
+  });
+
+  /* Prevent iOS pinch / double-tap zoom on the app chrome */
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
+}
+
+/* =========================================================================
+ * Fullscreen & init
+ * ========================================================================= */
+
+function toggleFullscreen() {
+  const doc = document;
+  const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement;
+  if (!fsEl) {
+    const target = $('app') || document.documentElement;
+    const req = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (req) {
+      try {
+        const p = req.call(target);
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {
+            if (els.remoteVideo.webkitEnterFullscreen) {
+              els.remoteVideo.webkitEnterFullscreen();
+            } else {
+              showToast('Fullscreen unavailable', 'error');
+            }
+          });
+        }
+      } catch (err) {
+        showToast('Fullscreen unavailable', 'error');
+      }
+    } else if (els.remoteVideo.webkitEnterFullscreen) {
+      els.remoteVideo.webkitEnterFullscreen();
+    } else {
+      showToast('Fullscreen unavailable', 'error');
+    }
+  } else {
+    const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
+    if (exit) {
+      try {
+        exit.call(doc);
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function init() {
+  try {
+    const flag = localStorage.getItem('campusdesk.saveToken');
+    const saved = localStorage.getItem('campusdesk.token');
+    if (flag === '0') {
+      els.saveToken.checked = false;
+    } else if (saved) {
+      els.tokenInput.value = saved;
+      els.saveToken.checked = true;
+    }
+  } catch (err) {
+    /* storage unavailable */
+  }
+
+  state.touchMode = TOUCH_DEVICE ? 'trackpad' : 'direct';
+  state.iceServers = [];
+  updateHud();
+  renderHosts();
+  setConnectStatus('Not connected', 'off');
+  wireEvents();
+  loadConfig();
+
+  // Keep the video element muted for autoplay policies
+  els.remoteVideo.muted = true;
+  els.remoteVideo.playsInline = true;
+}
+
+init();

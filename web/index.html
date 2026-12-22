@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f17">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CampusDesk">
+  <title>CampusDesk · Remote Desktop</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Remote desktop viewport -->
+    <main id="remoteStage" class="stage hidden">
+      <video id="remoteVideo" autoplay playsinline muted></video>
+      <div id="videoPlaceholder" class="placeholder">
+        <div class="spinner"></div>
+        <span id="placeholderText">Connecting to host…</span>
+      </div>
+      <div id="inputLayer" class="input-layer" tabindex="0" aria-label="Remote desktop input"></div>
+
+      <!-- Status HUD -->
+      <div id="hud" class="hud">
+        <div class="hud-head">
+          <span id="hudStatusDot" class="dot"></span>
+          <span id="hudTitle" class="hud-title">CampusDesk</span>
+          <span id="hudStatus" class="hud-status">Connecting</span>
+          <button id="btnHudToggle" class="icon-btn" title="Collapse / expand HUD" aria-label="Toggle HUD">▾</button>
+        </div>
+        <div id="hudBody" class="hud-body">
+          <div class="hud-grid">
+            <span class="hud-k">Route</span><span id="hudIce" class="hud-v">—</span>
+            <span class="hud-k">RTT</span><span id="hudRtt" class="hud-v">—</span>
+            <span class="hud-k">FPS</span><span id="hudFps" class="hud-v">—</span>
+            <span class="hud-k">Rate</span><span id="hudKbps" class="hud-v">—</span>
+            <span class="hud-k">Codec</span><span id="hudEncoder" class="hud-v">—</span>
+            <span class="hud-k">Input</span><span id="hudMode" class="hud-v">Trackpad</span>
+          </div>
+          <div class="hud-actions">
+            <button id="btnMode" class="hud-btn" title="Toggle trackpad / direct touch">Mode: Trackpad</button>
+            <button id="btnKeyframe" class="hud-btn" title="Request IDR keyframe">Keyframe</button>
+            <button id="btnFullscreen" class="hud-btn" title="Toggle fullscreen">Fullscreen</button>
+            <button id="btnShortcutsToggle" class="hud-btn" title="Toggle coding shortcut bar">Shortcuts</button>
+            <button id="btnDisconnect" class="hud-btn danger" title="Disconnect">Disconnect</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Remote clipboard banner -->
+      <div id="clipBanner" class="clip-banner hidden">
+        <span class="clip-icon">📋</span>
+        <span id="clipBannerText" class="clip-text"></span>
+        <button id="btnClipCopy" class="clip-btn primary">Copy</button>
+        <button id="btnClipDismiss" class="clip-btn" aria-label="Dismiss">✕</button>
+      </div>
+    </main>
+
+    <!-- Collapsible coding shortcut bar -->
+    <section id="shortcutPanel" class="shortcut-panel hidden" aria-label="Coding shortcuts">
+      <div class="sc-topline">
+        <span class="sc-title">Coding Shortcuts</span>
+        <span class="sc-hint">Tap toggles stay pressed on the host</span>
+        <button id="btnShortcutsHide" class="icon-btn" aria-label="Hide shortcuts">✕</button>
+      </div>
+
+      <div class="sc-row">
+        <span class="sc-label">Modifiers</span>
+        <div class="sc-btns">
+          <button class="key-btn mod-btn" data-mod="ctrl">Ctrl</button>
+          <button class="key-btn mod-btn" data-mod="alt">Alt</button>
+          <button class="key-btn mod-btn" data-mod="shift">Shift</button>
+          <button class="key-btn mod-btn" data-mod="win">Win</button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <span class="sc-label">Keys</span>
+        <div class="sc-btns">
+          <button class="key-btn" data-code="Escape">Esc</button>
+          <button class="key-btn" data-code="Tab">Tab</button>
+          <button class="key-btn" data-code="ArrowLeft">←</button>
+          <button class="key-btn" data-code="ArrowUp">↑</button>
+          <button class="key-btn" data-code="ArrowDown">↓</button>
+          <button class="key-btn" data-code="ArrowRight">→</button>
+          <button class="key-btn" data-code="Home">Home</button>
+          <button class="key-btn" data-code="End">End</button>
+          <button class="key-btn" data-code="Backspace">Bksp</button>
+          <button class="key-btn" data-code="Delete">Del</button>
+          <button class="key-btn" data-code="Enter">Enter</button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <span class="sc-label">Combos</span>
+        <div class="sc-btns">
+          <button class="key-btn combo-btn" data-combo="ctrl+c">Ctrl+C</button>
+          <button class="key-btn combo-btn" data-combo="ctrl+v">Ctrl+V</button>
+          <button class="key-btn combo-btn" data-combo="ctrl+s">Ctrl+S</button>
+          <button class="key-btn combo-btn" data-combo="ctrl+z">Ctrl+Z</button>
+          <button class="key-btn combo-btn" data-combo="alt+tab">Alt+Tab</button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <span class="sc-label">Text / IME</span>
+        <div class="sc-input-group">
+          <input id="textInput" type="text" placeholder="Soft keyboard / Chinese IME text…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button id="btnTextSend" class="action-btn primary">Send</button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <span class="sc-label">Clipboard</span>
+        <div class="sc-input-group">
+          <input id="clipInput" type="text" placeholder="Paste or type text to send to host…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button id="btnClipSend" class="action-btn primary">Send</button>
+          <button id="btnClipRead" class="action-btn">Read Local</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Connect overlay -->
+    <div id="connectOverlay" class="overlay">
+      <div class="card">
+        <div class="brand">
+          <img src="/icon.svg" alt="" class="brand-logo" width="48" height="48">
+          <div>
+            <h1>CampusDesk</h1>
+            <p>Low-latency WebRTC remote desktop</p>
+          </div>
+        </div>
+
+        <label for="tokenInput" class="field-label">Server Token</label>
+        <div class="token-row">
+          <input id="tokenInput" type="password" placeholder="Shared token" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button id="btnTokenToggle" class="ghost-btn" type="button">Show</button>
+        </div>
+        <label class="check-row">
+          <input id="saveToken" type="checkbox" checked>
+          <span>Remember token on this device</span>
+        </label>
+        <button id="btnConnect" class="primary wide-btn" type="button">Connect to Server</button>
+
+        <div class="status-line">
+          <span id="connectDot" class="dot off"></span>
+          <span id="connectStatus">Not connected</span>
+        </div>
+
+        <div class="hosts-head">
+          <span>Online Hosts</span>
+          <span id="hostCount" class="host-count">0</span>
+        </div>
+        <div id="hostList" class="host-list">
+          <div class="empty">Connect to the server to discover hosts.</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
