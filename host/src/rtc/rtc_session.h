@@ -59,6 +59,11 @@ public:
         std::function<void(int monitorId)> onSwitchMonitor;
         // Immediate diagnostic line for the host's flight recorder.
         std::function<void(const std::string& line)> onDiag;
+
+        std::function<void()> onFileOpen;
+        std::function<void()> onFileClosed;
+        std::function<void(const std::string& text)> onFileText;
+        std::function<void(const uint8_t* data, size_t size)> onFileBinary;
     };
 
     RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks,
@@ -77,6 +82,11 @@ public:
     bool isVideoOpen() const { return m_videoOpen.load(std::memory_order_relaxed); }
     bool isControlOpen() const { return m_controlOpen.load(std::memory_order_relaxed); }
     bool isClosed() const { return m_closed.load(std::memory_order_relaxed); }
+    bool isFileOpen() const;
+
+    bool sendFileText(const std::string& payload);
+    bool sendFileBinary(const uint8_t* data, size_t size);
+    size_t fileBufferedAmount() const;
 
     // True when the outgoing video buffer is backed up beyond the threshold.
     bool isCongested() const;
@@ -110,6 +120,7 @@ private:
     std::shared_ptr<rtc::Track> m_videoTrack;
     std::shared_ptr<rtc::DataChannel> m_mouseChannel;
     std::shared_ptr<rtc::DataChannel> m_controlChannel;
+    std::shared_ptr<rtc::DataChannel> m_fileChannel;
     std::shared_ptr<rtc::RtpPacketizationConfig> m_rtpConfig;
     std::shared_ptr<rtc::RtcpSrReporter> m_srReporter;
     std::chrono::steady_clock::time_point m_lastSrTime{};
@@ -122,6 +133,7 @@ private:
 
     std::atomic<bool> m_videoOpen{false};
     std::atomic<bool> m_controlOpen{false};
+    std::atomic<bool> m_fileOpen{false};
     std::atomic<bool> m_closed{false};
     std::atomic<bool> m_closing{false};
 

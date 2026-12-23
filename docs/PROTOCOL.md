@@ -93,7 +93,7 @@ Error codes: `unauthorized`, `invalid_message`, `host_offline`, `duplicate_host`
    ```
 
 2. **Host sends SDP Offer**:
-   Host creates `PeerConnection`, adds `sendonly` H.264 video track and creates DataChannels `mouse-move` and `control`, then sends:
+   Host creates `PeerConnection`, adds `sendonly` H.264 video track and creates DataChannels `mouse-move`, `control`, and `file-transfer`, then sends:
    Host -> Server:
    ```json
    { "type": "offer", "targetId": "c-uuid", "sdp": "v=0\r\n..." }
@@ -188,6 +188,92 @@ Created by Host with `ordered = true`.
 - Switch active monitor (Client -> Host):
   `{"t":"mon","id":1}`
   Host re-initializes DXGI capture on monitor `id`, updates WinInput monitor rect, re-initializes the H.264 encoder for the new dimensions, forces an immediate IDR keyframe, and broadcasts the updated `meta`.
+
+### 3.4 DataChannel 3: `file-transfer` (Reliable, Ordered)
+Created by Host with `ordered = true`. Text frames are UTF-8 JSON objects with a `"t"` field; binary frames carry raw file bytes for the currently active upload or download.
+
+- Fixed Host transfer directory: `%USERPROFILE%\Downloads\CampusDesk` (resolved via `SHGetKnownFolderPath(FOLDERID_Downloads)`, falling back to `%USERPROFILE%\Downloads\CampusDesk`). Clients never supply a directory path; all operations are confined to this folder.
+- Maximum file size: `maxBytes` (default `524288000` = 500 MiB). Downloads/uploads larger than this are rejected with `too_large`.
+- Chunk size: `16384` bytes (16 KiB, safe SCTP message size). Binary frames carry raw file bytes with no header; the active transfer is identified by the preceding start/ack exchange.
+- Concurrency: at most one upload (`f_put_*`) and one download (`f_get`) may be active at a time; overlapping requests are rejected with `busy`.
+- Uploads are written to `<savedAs>.campusdesk.part` (truncate mode) and atomically renamed to the final name on completion. Existing files are never overwritten: collisions are saved as `name (1).ext`, `name (2).ext`, etc. Partial `.campusdesk.part` files are hidden from listings and deleted on cancel/error/shutdown.
+- `id` is a client-generated opaque string echoed by the Host in every response/error for that transfer.
+
+#### 3.4.1 List files
+Client -> Host:
+```json
+{"t":"f_list"}
+```
+Host -> Client:
+```json
+{"t":"f_list_res","dir":"Downloads\\CampusDesk","maxBytes":524288000,"files":[{"name":"report.pdf","size":1234,"mtime":1734930000}]}
+```
+- `dir`: human-readable display path of the transfer folder (e.g. `Downloads\CampusDesk`), also passed to `onFileReceived`.
+- `maxBytes`: maximum accepted file size in bytes.
+- `files`: regular files directly inside the transfer folder only; directories, symlinks/reparse points, and `*.campusdesk.part` files are skipped. Sorted by `mtime` descending (ties by `name` ascending).
+- `size`: file size in bytes; `mtime`: Unix epoch seconds (UTC).
+
+#### 3.4.2 Upload (Client -> Host)
+1. Start:
+   Client -> Host:
+   ```json
+   {"t":"f_put_start","id":"u1","name":"report.pdf","size":1234}
+   ```
+   Host validates in order: no other upload active (`busy`), `size <= maxBytes` (`too_large`), sanitized filename non-empty (`invalid_name`). `name` is sanitized to a safe basename (no `/`, `\`, `:`, invalid Windows characters, control characters, trailing dot/space, or reserved device names such as `CON`, `NUL`, `COM1`, `LPT1`).
+   Host ensures the transfer directory exists, picks a unique final name, opens `<finalName>.campusdesk.part` in binary truncate mode, and replies:
+   ```json
+   {"t":"f_put_ack","id":"u1","savedAs":"report (1).pdf","chunkSize":16384}
+   ```
+2. Binary data:
+   Client -> Host sends zero or more binary frames (typically `chunkSize` bytes, final frame may be shorter). Host writes them directly to the `.part` stream. If `receivedBytes + frameSize > size`, Host aborts the upload, deletes the `.part` file, and sends `f_err` with code `size_mismatch`.
+3. End:
+   Client -> Host:
+   ```json
+   {"t":"f_put_end","id":"u1"}
+   ```
+   Host verifies `receivedBytes == size`; on mismatch it deletes `.part` and sends `f_err` (`size_mismatch`). On success it flushes/closes the stream, renames `.part` to the final path, and replies:
+   ```json
+   {"t":"f_put_done","id":"u1","name":"report (1).pdf","size":1234}
+   ```
+   Host then invokes its upload-complete callback (`onFileReceived`) and immediately pushes a fresh `f_list_res`.
+
+#### 3.4.3 Download (Host -> Client)
+Client -> Host:
+```json
+{"t":"f_get","id":"d1","name":"report.pdf"}
+```
+Host rejects with `invalid_name` if `name` contains `/`, `\`, `:`, equals `.` or `..`, or is changed by filename sanitization. Host verifies the resolved candidate is a direct child of the transfer directory (no directory escape), exists, is a regular file, and is NOT a symlink; then checks `size <= maxBytes` (`too_large`) and no download active (`busy`). Other errors use `not_found` or `io_error`.
+
+Host -> Client:
+```json
+{"t":"f_get_start","id":"d1","name":"report.pdf","size":1234,"chunkSize":16384}
+```
+Host streams zero or more binary frames of at most `chunkSize` bytes. Backpressure: while the DataChannel buffered amount exceeds 512 KiB, the Host pauses (polling every 2 ms) and aborts promptly if the transfer is cancelled, then continues. Transfer completes with:
+```json
+{"t":"f_get_end","id":"d1","size":1234}
+```
+For `size == 0` (empty file), Host sends `f_get_start` followed immediately by `f_get_end` with zero binary frames.
+
+#### 3.4.4 Cancel
+Client -> Host:
+```json
+{"t":"f_cancel","id":"u1"}
+```
+Cancels the matching upload (closes stream and deletes `.campusdesk.part`) and/or the matching download thread (stops chunk sending and joins it cleanly). No response frame is sent.
+
+#### 3.4.5 Open transfer folder
+Client -> Host:
+```json
+{"t":"f_open_dir"}
+```
+Host ensures the fixed transfer directory exists and opens it in Windows Explorer via `ShellExecuteW(nullptr, L"open", transferDir, nullptr, nullptr, SW_SHOWNORMAL)`. No user-supplied path is accepted, and no response frame is sent.
+
+#### 3.4.6 Error envelope
+Host -> Client:
+```json
+{"t":"f_err","id":"u1","code":"too_large","message":"File exceeds the maximum allowed size"}
+```
+Error codes: `too_large`, `busy`, `invalid_name`, `not_found`, `size_mismatch`, `io_error`.
 
 ---
 

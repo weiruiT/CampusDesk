@@ -121,6 +121,7 @@ add_executable(campusdesk_host
     src/encode/mf_encoder.cpp
     src/input/win_input.cpp
     src/rtc/rtc_session.cpp
+    src/transfer/file_transfer.cpp
 )
 
 target_compile_features(campusdesk_host PRIVATE cxx_std_20)

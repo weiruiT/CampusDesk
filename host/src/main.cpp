@@ -32,6 +32,7 @@
 #include "encode/mf_encoder.h"
 #include "input/win_input.h"
 #include "rtc/rtc_session.h"
+#include "transfer/file_transfer.h"
 
 namespace {
 
@@ -49,6 +50,8 @@ struct Options {
     int maxQp = -1;
     int monitor = 0;
     int maxClients = 2;
+    std::string transferDir;
+    int maxFileMb = 500;
     std::vector<std::string> stun;
     bool selfTest = false;
     bool verbose = false;
@@ -175,6 +178,21 @@ std::wstring utf8ToWide(const std::string& s) {
     return out;
 }
 
+std::wstring formatByteSize(uint64_t bytes) {
+    char buf[64];
+    if (bytes < 1024ull) {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    } else if (bytes < 1024ull * 1024ull) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+    } else if (bytes < 1024ull * 1024ull * 1024ull) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f GB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return utf8ToWide(buf);
+}
+
 std::atomic<unsigned> g_notifyIconId{1};
 
 void copyWideTruncated(wchar_t* dst, size_t dstCount, const std::wstring& src) {
@@ -289,6 +307,8 @@ void printUsage(const char* exe) {
         "  --max-qp <n>       Maximum QP 0-51 (default 24 crisp / 0 balanced)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
         "  --max-clients <n>  Maximum concurrent clients, 1-16 (default 2)\n"
+        "  --transfer-dir <path> Directory for received files (default system transfer folder)\n"
+        "  --max-file-mb <n>  Maximum accepted file size in MB, 1-2048 (default 500)\n"
         "  --no-notify        Disable Windows desktop tray notifications\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
@@ -383,6 +403,12 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         } else if (arg == "--max-clients") {
             if (!needValue()) return false;
             opt.maxClients = std::clamp(std::atoi(value.c_str()), 1, 16);
+        } else if (arg == "--transfer-dir") {
+            if (!needValue()) return false;
+            opt.transferDir = value;
+        } else if (arg == "--max-file-mb") {
+            if (!needValue()) return false;
+            opt.maxFileMb = std::clamp(std::atoi(value.c_str()), 1, 2048);
         } else if (arg == "--no-notify") {
             opt.notify = false;
         } else if (arg == "--stun") {
@@ -897,12 +923,18 @@ int runSelfTest(const Options& opt) {
     std::printf("[self-test] RTP MTU guard (IPv6+SRTP <= 1280): %s (max_rtp=%zu max_ipv6_srtp=%zu)\n",
                 mtuOk ? "OK" : "FAIL", maxRtpBytes, maxIpv6SrtpBytes);
 
+    std::string ftErr;
+    const bool ftOk = FileTransferManager::runSelfTest(&ftErr);
+    std::printf("[self-test] file transfer guard (sanitize/dedup): %s%s%s\n",
+                ftOk ? "OK" : "FAIL", (!ftOk && !ftErr.empty()) ? " - " : "",
+                (!ftOk && !ftErr.empty()) ? ftErr.c_str() : "");
+
     const bool profileValid = (spsProfileIdc == 0x42);
     const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
-                      profileValid && pixelsValid && mtuOk;
+                      profileValid && pixelsValid && mtuOk && ftOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -985,10 +1017,17 @@ int main(int argc, char** argv) {
         return exitCode;
     }
 
+    const std::filesystem::path resolvedTransferDir =
+        opt.transferDir.empty()
+            ? FileTransferManager::defaultTransferDir()
+            : std::filesystem::path(utf8ToWide(opt.transferDir));
+    const std::string transferDirUtf8 = wideToUtf8(resolvedTransferDir.wstring());
+
     diagOpen("logs/host_diag.log");
     diagWriteLine("START hostId=%s name=\"%s\" server=%s fps=%d bitrate=%d monitor=%d maxClients=%d notify=%d",
                   opt.hostId.c_str(), opt.hostName.c_str(), opt.server.c_str(), opt.fps,
                   opt.bitrate, opt.monitor, opt.maxClients, opt.notify ? 1 : 0);
+    logLine("file transfer dir: %s (max file %d MB)", transferDirUtf8.c_str(), opt.maxFileMb);
 
     // Shared state used across main thread and libdatachannel callback threads.
     std::mutex wsEventMutex;
@@ -1062,13 +1101,28 @@ int main(int argc, char** argv) {
     if (qpcFreq.QuadPart <= 0) qpcFreq.QuadPart = 1;
 
     std::map<std::string, std::shared_ptr<RtcSession>> sessions;
+    std::unordered_map<std::string, std::shared_ptr<FileTransferManager>> fileManagers;
     std::unordered_map<std::string, std::string> clientIps;
     std::unordered_map<std::string, bool> connectedNotified;
     int activeMonitor = opt.monitor;
     std::atomic<int> requestedMonitor{-1};
 
-    // Builds callbacks for a new client session.
-    auto buildCallbacks = [&](const std::string& clientId) {
+    auto removeFileManager = [&](const std::string& clientId) {
+        auto ftIt = fileManagers.find(clientId);
+        if (ftIt == fileManagers.end()) return;
+        if (ftIt->second) {
+            try {
+                ftIt->second->shutdown();
+            } catch (...) {
+            }
+        }
+        fileManagers.erase(ftIt);
+    };
+
+    // Builds callbacks for a new client session. ftSlot is populated with the
+    // session's FileTransferManager right after the session is constructed.
+    auto buildCallbacks = [&](const std::string& clientId,
+                              std::shared_ptr<std::weak_ptr<FileTransferManager>> ftSlot) {
         RtcSession::Callbacks cb;
         cb.onLocalOffer = [clientId, &queueSignal](const std::string& sdp) {
             nlohmann::json j;
@@ -1127,6 +1181,22 @@ int main(int argc, char** argv) {
             requestedMonitor.store(monitorId);
         };
         cb.onDiag = [](const std::string& line) { diagWriteLine("%s", line.c_str()); };
+        cb.onFileOpen = [clientId]() {
+            logLine("client %s file channel open", clientId.c_str());
+        };
+        cb.onFileClosed = [clientId, ftSlot]() {
+            logLine("client %s file channel closed", clientId.c_str());
+            auto ft = ftSlot ? ftSlot->lock() : nullptr;
+            if (ft) ft->handleChannelClosed();
+        };
+        cb.onFileText = [ftSlot](const std::string& text) {
+            auto ft = ftSlot ? ftSlot->lock() : nullptr;
+            if (ft) ft->handleTextMessage(text);
+        };
+        cb.onFileBinary = [ftSlot](const uint8_t* data, size_t size) {
+            auto ft = ftSlot ? ftSlot->lock() : nullptr;
+            if (ft) ft->handleBinaryMessage(data, size);
+        };
         return cb;
     };
 
@@ -1138,6 +1208,15 @@ int main(int argc, char** argv) {
     Clock::time_point nextWsAttempt = Clock::now();
 
     auto closeAllSessions = [&]() {
+        for (auto& kv : fileManagers) {
+            if (kv.second) {
+                try {
+                    kv.second->shutdown();
+                } catch (...) {
+                }
+            }
+        }
+        fileManagers.clear();
         if (sessions.empty()) return;
         for (auto& kv : sessions) {
             logLine("closing session %s", kv.first.c_str());
@@ -1167,6 +1246,7 @@ int main(int argc, char** argv) {
             if (it->second->isClosed()) {
                 logLine("client %s session closed", it->first.c_str());
                 it->second->close();
+                removeFileManager(it->first);
                 auto ipIt = clientIps.find(it->first);
                 closedClients.emplace_back(it->first,
                                            ipIt != clientIps.end() ? ipIt->second : std::string());
@@ -1258,11 +1338,53 @@ int main(int argc, char** argv) {
             if (existing != sessions.end()) {
                 existing->second->close();
                 sessions.erase(existing);
+                removeFileManager(clientId);
                 input.releaseAll();
             }
             clientIps[clientId] = clientIp;
+            auto ftSlot = std::make_shared<std::weak_ptr<FileTransferManager>>();
             auto session = std::make_shared<RtcSession>(clientId, opt.stun,
-                                                        buildCallbacks(clientId), opt.verbose);
+                                                        buildCallbacks(clientId, ftSlot),
+                                                        opt.verbose);
+            {
+                FileTransferManager::Callbacks ftCb;
+                std::weak_ptr<RtcSession> weakSession = session;
+                ftCb.sendText = [weakSession](const std::string& jsonText) -> bool {
+                    auto s = weakSession.lock();
+                    return s ? s->sendFileText(jsonText) : false;
+                };
+                ftCb.sendBinary = [weakSession](const uint8_t* data, size_t size) -> bool {
+                    auto s = weakSession.lock();
+                    return s ? s->sendFileBinary(data, size) : false;
+                };
+                ftCb.bufferedAmount = [weakSession]() -> size_t {
+                    auto s = weakSession.lock();
+                    return s ? s->fileBufferedAmount() : 0;
+                };
+                ftCb.onFileReceived = [clientId, notify = opt.notify](
+                                          const std::string& name, uint64_t size,
+                                          const std::string& dir) {
+                    logLine("client %s received file \"%s\" (%s / %llu bytes) -> %s",
+                            clientId.c_str(), name.c_str(),
+                            wideToUtf8(formatByteSize(size)).c_str(),
+                            static_cast<unsigned long long>(size), dir.c_str());
+                    diagWriteLine("file received client=%s name=\"%s\" bytes=%llu dir=%s",
+                                  clientId.c_str(), name.c_str(),
+                                  static_cast<unsigned long long>(size), dir.c_str());
+                    if (notify) {
+                        const std::wstring body = L"文件: " + utf8ToWide(name) + L"  大小: " +
+                                                  formatByteSize(size) + L"  保存至: " +
+                                                  utf8ToWide(dir);
+                        showDesktopNotification(L"CampusDesk — 已收到文件", body, false);
+                    }
+                };
+                auto ftManager = std::make_shared<FileTransferManager>(
+                    resolvedTransferDir,
+                    static_cast<uint64_t>(opt.maxFileMb) * 1024ull * 1024ull,
+                    std::move(ftCb));
+                *ftSlot = ftManager;
+                fileManagers[clientId] = ftManager;
+            }
             session->setMeta(capture.width(), capture.height(), activeMonitor,
                              buildMonitorMetas());
             sessions[clientId] = session;
@@ -1275,6 +1397,7 @@ int main(int argc, char** argv) {
                 logLine("failed to start WebRTC session for %s", clientId.c_str());
                 sessions.erase(clientId);
                 clientIps.erase(clientId);
+                removeFileManager(clientId);
             }
         } else if (type == "answer") {
             const std::string clientId = j.value("clientId", std::string());
@@ -1303,6 +1426,7 @@ int main(int argc, char** argv) {
                 logLine("signaling: client %s disconnected", clientId.c_str());
                 it->second->close();
                 sessions.erase(it);
+                removeFileManager(clientId);
                 auto ipIt = clientIps.find(clientId);
                 const std::string ip = ipIt != clientIps.end() ? ipIt->second : std::string();
                 clientIps.erase(clientId);

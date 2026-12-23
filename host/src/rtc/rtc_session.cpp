@@ -178,8 +178,10 @@ RtcSession::~RtcSession() {
     }
     {
         std::lock_guard<std::mutex> lk(m_channelMutex);
+        m_fileOpen.store(false, std::memory_order_relaxed);
         m_mouseChannel.reset();
         m_controlChannel.reset();
+        m_fileChannel.reset();
         m_videoTrack.reset();
         m_rtpConfig.reset();
         m_srReporter.reset();
@@ -257,6 +259,7 @@ bool RtcSession::start() {
             if (terminal) {
                 m_videoOpen.store(false);
                 m_controlOpen.store(false);
+                m_fileOpen.store(false);
                 const bool wasClosed = m_closed.exchange(true);
                 if (!wasClosed && m_callbacks.onClosed) {
                     m_callbacks.onClosed();
@@ -403,12 +406,48 @@ bool RtcSession::start() {
             }
         });
 
+        // DataChannel 3: file-transfer (reliable, ordered).
+        rtc::DataChannelInit fileInit;
+        fileInit.reliability.unordered = false;
+        auto fileChannel = pc->createDataChannel("file-transfer", fileInit);
+        fileChannel->onOpen([this]() {
+            if (m_closing.load()) return;
+            m_fileOpen.store(true, std::memory_order_relaxed);
+            if (m_callbacks.onFileOpen) {
+                m_callbacks.onFileOpen();
+            }
+        });
+        fileChannel->onClosed([this]() {
+            m_fileOpen.store(false, std::memory_order_relaxed);
+            if (m_callbacks.onFileClosed) {
+                m_callbacks.onFileClosed();
+            }
+        });
+        fileChannel->onError([this](std::string) {
+            m_fileOpen.store(false, std::memory_order_relaxed);
+        });
+        fileChannel->onMessage([this](rtc::message_variant data) {
+            if (m_closing.load()) return;
+            if (std::holds_alternative<std::string>(data)) {
+                if (m_callbacks.onFileText) {
+                    m_callbacks.onFileText(std::get<std::string>(data));
+                }
+            } else if (std::holds_alternative<rtc::binary>(data)) {
+                const auto& bin = std::get<rtc::binary>(data);
+                if (m_callbacks.onFileBinary) {
+                    m_callbacks.onFileBinary(reinterpret_cast<const uint8_t*>(bin.data()),
+                                             bin.size());
+                }
+            }
+        });
+
         {
             std::lock_guard<std::mutex> lk(m_channelMutex);
             m_pc = pc;
             m_videoTrack = videoTrack;
             m_mouseChannel = mouseChannel;
             m_controlChannel = controlChannel;
+            m_fileChannel = fileChannel;
             m_rtpConfig = rtpConfig;
             m_srReporter = srReporter;
             m_lastSrTime = {};
@@ -543,6 +582,60 @@ bool RtcSession::sendClipboard(const std::string& text) {
     j["t"] = "clip";
     j["text"] = text;
     return sendControlJson(dumpJson(j));
+}
+
+bool RtcSession::isFileOpen() const {
+    return m_fileOpen.load(std::memory_order_relaxed);
+}
+
+bool RtcSession::sendFileText(const std::string& payload) {
+    if (m_closing.load()) return false;
+    std::shared_ptr<rtc::DataChannel> file;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        file = m_fileChannel;
+    }
+    if (!file || !file->isOpen()) return false;
+    try {
+        return file->send(payload);
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool RtcSession::sendFileBinary(const uint8_t* data, size_t size) {
+    if (!data || size == 0 || m_closing.load()) return false;
+    std::shared_ptr<rtc::DataChannel> file;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        file = m_fileChannel;
+    }
+    if (!file || !file->isOpen()) return false;
+    try {
+        return file->send(reinterpret_cast<const rtc::byte*>(data), size);
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+size_t RtcSession::fileBufferedAmount() const {
+    std::shared_ptr<rtc::DataChannel> file;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        file = m_fileChannel;
+    }
+    if (!file) return 0;
+    try {
+        return file->bufferedAmount();
+    } catch (const std::exception&) {
+        return 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 void RtcSession::setMeta(int width, int height, int monitorId,
@@ -681,6 +774,7 @@ void RtcSession::close() {
     }
     m_videoOpen.store(false);
     m_controlOpen.store(false);
+    m_fileOpen.store(false);
     m_closed.store(true);
 
     std::shared_ptr<rtc::PeerConnection> pc;

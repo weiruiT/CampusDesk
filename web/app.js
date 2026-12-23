@@ -48,6 +48,23 @@ const els = {
   btnShortcutsToggle: $('btnShortcutsToggle'),
   btnDisconnect: $('btnDisconnect'),
 
+  btnFiles: $('btnFiles'),
+  filePanel: $('filePanel'),
+  fileDirLabel: $('fileDirLabel'),
+  btnFileOpenDir: $('btnFileOpenDir'),
+  btnFileRefresh: $('btnFileRefresh'),
+  btnFileClose: $('btnFileClose'),
+  fileDropZone: $('fileDropZone'),
+  filePicker: $('filePicker'),
+  fileLimitHint: $('fileLimitHint'),
+  fileTransferBar: $('fileTransferBar'),
+  fileTransferName: $('fileTransferName'),
+  fileTransferFill: $('fileTransferFill'),
+  fileTransferMeta: $('fileTransferMeta'),
+  btnFileCancel: $('btnFileCancel'),
+  fileListCount: $('fileListCount'),
+  fileList: $('fileList'),
+
   kbDock: $('kbDock'),
   btnKeyboardDone: $('btnKeyboardDone'),
   liveKeyInput: $('liveKeyInput'),
@@ -96,6 +113,7 @@ const state = {
   pc: null,
   mouseDC: null,
   ctrlDC: null,
+  fileDC: null,
   pendingCandidates: [],
   iceServers: [],
   configLoaded: false,
@@ -133,6 +151,14 @@ const state = {
   pingTimer: null,
   statsTimer: null,
   initialKfTimer: null,
+
+  filePanelOpen: false,
+  fileMaxBytes: 524288000,
+  fileDir: '',
+  fileList: [],
+  activeUpload: null,
+  activeDownload: null,
+  uploadQueue: [],
 };
 
 /* =========================================================================
@@ -547,14 +573,17 @@ function closePeer() {
   const pc = state.pc;
   const mdc = state.mouseDC;
   const cdc = state.ctrlDC;
+  const fdc = state.fileDC;
   state.pc = null;
   state.mouseDC = null;
   state.ctrlDC = null;
+  state.fileDC = null;
   state.statsPrev = null;
   state.pendingCandidates = [];
   stopTimers();
+  resetFileTransferState();
 
-  for (const dc of [mdc, cdc]) {
+  for (const dc of [mdc, cdc, fdc]) {
     if (!dc) continue;
     try {
       dc.onmessage = null;
@@ -607,6 +636,7 @@ function endSession(reason, notifyServer = true) {
     sendSignal({ type: 'disconnect', hostId: state.hostId });
   }
   closePeer();
+  resetFileTransferState();
   clearStickyModifiers(false);
   closeLiveKeyboard();
 
@@ -676,6 +706,26 @@ function setupDataChannel(channel) {
       setHudConn('connected');
       els.placeholder.classList.add('hidden');
       if (state.pc) scheduleInitialKfRequest(state.pc);
+    };
+    channel.onopen = onOpen;
+    if (channel.readyState === 'open') onOpen();
+  } else if (name === 'file-transfer') {
+    state.fileDC = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = 256 * 1024;
+    channel.onmessage = (ev) => handleFileMessage(ev.data);
+    channel.onerror = () => {};
+    channel.onclose = () => {
+      if (state.fileDC !== channel) return;
+      state.fileDC = null;
+      resetFileTransferState();
+      if (state.inSession) showToast('File channel closed', 'error', 3200);
+    };
+    let opened = false;
+    const onOpen = () => {
+      if (opened || state.fileDC !== channel) return;
+      opened = true;
+      if (state.filePanelOpen) requestFileList(false);
     };
     channel.onopen = onOpen;
     if (channel.readyState === 'open') onOpen();
@@ -1506,6 +1556,7 @@ function normalizeWheelDelta(delta, deltaMode) {
 
 function onWheel(e) {
   if (!state.inSession) return;
+  if (isFilePanelTarget(e.target)) return;
   e.preventDefault();
   const rawDx = normalizeWheelDelta(e.deltaX || 0, e.deltaMode);
   const rawDy = normalizeWheelDelta(e.deltaY || 0, e.deltaMode);
@@ -1671,8 +1722,16 @@ function isEditableTarget(target) {
   );
 }
 
+function isFilePanelTarget(target) {
+  if (!els.filePanel) return false;
+  if (target && els.filePanel.contains(target)) return true;
+  const active = document.activeElement;
+  return !!(active && els.filePanel.contains(active));
+}
+
 function onKeyDown(e) {
   if (!state.inSession) return;
+  if (isFilePanelTarget(e.target)) return;
   if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
     els.remoteVideo.play().catch(() => {});
   }
@@ -1689,6 +1748,7 @@ function onKeyDown(e) {
 
 function onKeyUp(e) {
   if (!state.inSession) return;
+  if (isFilePanelTarget(e.target)) return;
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
@@ -2417,6 +2477,773 @@ async function handleRemoteClip(text) {
 }
 
 /* =========================================================================
+ * P2P file transfer (DataChannel "file-transfer")
+ * ========================================================================= */
+
+const FILE_CHUNK_FALLBACK = 16384;
+const FILE_BUFFER_LIMIT = 1024 * 1024;
+const filePending = new Map();
+let fileIdSeq = 0;
+
+function nextFileId(prefix) {
+  fileIdSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}_${fileIdSeq}`;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = n / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  const text = value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+  return `${text} ${units[idx]}`;
+}
+
+function makeCancelledError() {
+  const err = new Error('cancelled');
+  err.cancelled = true;
+  return err;
+}
+
+function sendFileJSON(obj) {
+  const dc = state.fileDC;
+  if (dc && dc.readyState === 'open') {
+    try {
+      dc.send(JSON.stringify(obj));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function waitForFileMessage(id, type, timeoutMs) {
+  const key = `${id}:${type}`;
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const entry = {
+      resolve: (value) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (filePending.get(key) === entry) filePending.delete(key);
+        resolve(value);
+      },
+      reject: (err) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (filePending.get(key) === entry) filePending.delete(key);
+        reject(err);
+      },
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        entry.reject(new Error(`Timed out waiting for host (${type})`));
+      }, timeoutMs);
+    }
+    filePending.set(key, entry);
+  });
+}
+
+function resolveFileWaiter(id, type, value) {
+  const entry = filePending.get(`${id}:${type}`);
+  if (entry) entry.resolve(value);
+}
+
+function rejectFileWaiters(id, err) {
+  let count = 0;
+  const prefix = `${id}:`;
+  for (const key of Array.from(filePending.keys())) {
+    if (key.indexOf(prefix) !== 0) continue;
+    const entry = filePending.get(key);
+    filePending.delete(key);
+    try {
+      entry.reject(err);
+    } catch (e) {
+      /* ignore */
+    }
+    count += 1;
+  }
+  return count > 0;
+}
+
+function renderFilePanelMeta() {
+  if (els.fileDirLabel) {
+    els.fileDirLabel.textContent = state.fileDir || 'Shared folder';
+  }
+  if (els.fileLimitHint) {
+    const dir = state.fileDir || 'host shared folder';
+    const limit =
+      state.fileMaxBytes > 0
+        ? `max ${formatBytes(state.fileMaxBytes)} per file`
+        : 'direct P2P';
+    els.fileLimitHint.textContent = `Sent directly P2P to ${dir} · ${limit}`;
+  }
+}
+
+function renderFileList() {
+  if (!els.fileList) return;
+  const files = Array.isArray(state.fileList) ? state.fileList : [];
+  if (els.fileListCount) els.fileListCount.textContent = String(files.length);
+  els.fileList.innerHTML = '';
+  if (!files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'fp-empty';
+    empty.textContent =
+      state.fileDC && state.fileDC.readyState === 'open'
+        ? 'No files in shared folder yet.'
+        : 'Connecting file channel…';
+    els.fileList.appendChild(empty);
+    return;
+  }
+  for (const f of files) {
+    const row = document.createElement('div');
+    row.className = 'fp-row';
+
+    const info = document.createElement('div');
+    info.className = 'fp-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'fp-name';
+    nameEl.textContent = f.name;
+    nameEl.title = f.name;
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'fp-meta';
+    const parts = [formatBytes(Number(f.size))];
+    const mtime = Number(f.mtime);
+    if (Number.isFinite(mtime) && mtime > 0) {
+      try {
+        parts.push(new Date(mtime * 1000).toLocaleString());
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    metaEl.textContent = parts.join(' · ');
+
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+
+    const btn = document.createElement('button');
+    btn.className = 'fp-dl-btn';
+    btn.type = 'button';
+    btn.textContent = 'Download';
+    btn.addEventListener('click', () => startDownload(f.name));
+
+    row.appendChild(info);
+    row.appendChild(btn);
+    els.fileList.appendChild(row);
+  }
+}
+
+function requestFileList(notify) {
+  if (!state.fileDC || state.fileDC.readyState !== 'open') {
+    if (notify) showToast('File channel not ready', 'error', 3000);
+    return false;
+  }
+  return sendFileJSON({ t: 'f_list' });
+}
+
+function setFilePanelOpen(open) {
+  if (!els.filePanel || !els.btnFiles) return;
+  const willOpen = Boolean(open);
+  state.filePanelOpen = willOpen;
+  els.filePanel.classList.toggle('hidden', !willOpen);
+  els.btnFiles.classList.toggle('active', willOpen);
+  if (willOpen) {
+    renderFileList();
+    requestFileList(false);
+  } else if (els.fileDropZone) {
+    els.fileDropZone.classList.remove('drag-over');
+  }
+}
+
+function toggleFilePanel() {
+  setFilePanelOpen(!state.filePanelOpen);
+}
+
+function showFileTransferBar(name) {
+  if (!els.fileTransferBar) return;
+  els.fileTransferBar.classList.remove('hidden');
+  if (els.fileTransferName) els.fileTransferName.textContent = name || '';
+  if (els.fileTransferFill) els.fileTransferFill.style.width = '0%';
+  if (els.fileTransferMeta) els.fileTransferMeta.textContent = '';
+}
+
+function hideFileTransferBar() {
+  if (!els.fileTransferBar) return;
+  els.fileTransferBar.classList.add('hidden');
+  if (els.fileTransferFill) els.fileTransferFill.style.width = '0%';
+  if (els.fileTransferName) els.fileTransferName.textContent = '';
+  if (els.fileTransferMeta) els.fileTransferMeta.textContent = '';
+}
+
+function updateTransferProgress(name, done, total, rateBps, verb) {
+  if (!els.fileTransferBar) return;
+  els.fileTransferBar.classList.remove('hidden');
+  if (els.fileTransferName) els.fileTransferName.textContent = name || '';
+  const pct =
+    total > 0 ? Math.min(100, Math.max(0, Math.floor((done / total) * 100))) : 0;
+  if (els.fileTransferFill) els.fileTransferFill.style.width = `${pct}%`;
+  if (els.fileTransferMeta) {
+    const rate = formatBytes(Math.max(0, rateBps || 0));
+    els.fileTransferMeta.textContent = `${verb || 'Transferring'} ${pct}% · ${formatBytes(
+      done
+    )} / ${formatBytes(total)} · ${rate}/s`;
+  }
+}
+
+function updateTransferRate(transfer, done) {
+  const now = performance.now();
+  const dt = (now - transfer.lastTickAt) / 1000;
+  if (dt >= 0.2) {
+    const delta = done - transfer.lastTickBytes;
+    if (delta >= 0) {
+      const inst = delta / dt;
+      transfer.rateBps = transfer.rateBps
+        ? transfer.rateBps * 0.65 + inst * 0.35
+        : inst;
+    }
+    transfer.lastTickAt = now;
+    transfer.lastTickBytes = done;
+  }
+  return transfer.rateBps || 0;
+}
+
+function updateUploadProgress(upload) {
+  const rate = updateTransferRate(upload, upload.sent);
+  updateTransferProgress(upload.name, upload.sent, upload.size, rate, 'Uploading');
+}
+
+function updateDownloadProgress(dl) {
+  const rate = updateTransferRate(dl, dl.received);
+  updateTransferProgress(dl.name, dl.received, dl.size, rate, 'Downloading');
+}
+
+function waitBufferedLow(dc, transfer) {
+  return new Promise((resolve) => {
+    if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= FILE_BUFFER_LIMIT) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let poll = null;
+    const onLow = () => {
+      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= FILE_BUFFER_LIMIT) {
+        finish();
+      }
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (poll) clearInterval(poll);
+      try {
+        dc.removeEventListener('bufferedamountlow', onLow);
+      } catch (err) {
+        /* ignore */
+      }
+      resolve();
+    };
+    try {
+      dc.addEventListener('bufferedamountlow', onLow);
+    } catch (err) {
+      /* ignore */
+    }
+    poll = setInterval(() => {
+      if (
+        (transfer && (transfer.cancelled || transfer.aborted)) ||
+        !dc ||
+        dc.readyState !== 'open' ||
+        dc.bufferedAmount <= FILE_BUFFER_LIMIT
+      ) {
+        finish();
+      }
+    }, 100);
+  });
+}
+
+function checkUploadAbort(upload) {
+  if (upload.cancelled) throw makeCancelledError();
+  if (upload.aborted) throw new Error(upload.error || 'host rejected transfer');
+}
+
+function processUploadQueue() {
+  if (state.activeUpload || state.activeDownload) return;
+  if (!state.uploadQueue.length) return;
+  if (!state.fileDC || state.fileDC.readyState !== 'open') {
+    state.uploadQueue = [];
+    hideFileTransferBar();
+    showToast('File channel not ready', 'error', 3200);
+    return;
+  }
+  const file = state.uploadQueue.shift();
+  startUpload(file).catch((err) => {
+    console.warn('Upload task failed', err);
+  });
+}
+
+async function startUpload(file) {
+  const dc = state.fileDC;
+  if (!dc || dc.readyState !== 'open') {
+    throw new Error('File channel not ready');
+  }
+  const id = nextFileId('up');
+  const upload = {
+    id,
+    file,
+    name: file.name || 'file',
+    size: Number(file.size) || 0,
+    sent: 0,
+    chunkSize: FILE_CHUNK_FALLBACK,
+    savedAs: '',
+    cancelled: false,
+    aborted: false,
+    error: '',
+    finished: false,
+    rateBps: 0,
+    startedAt: performance.now(),
+    lastTickAt: performance.now(),
+    lastTickBytes: 0,
+  };
+  state.activeUpload = upload;
+  showFileTransferBar(upload.name);
+  updateTransferProgress(upload.name, 0, upload.size, 0, 'Uploading');
+
+  try {
+    const ackPromise = waitForFileMessage(id, 'f_put_ack', 20000);
+    if (
+      !sendFileJSON({
+        t: 'f_put_start',
+        id,
+        name: upload.name,
+        size: upload.size,
+      })
+    ) {
+      throw new Error('File channel closed');
+    }
+    const ack = await ackPromise;
+    checkUploadAbort(upload);
+    const chunkSize = Number(ack && ack.chunkSize);
+    upload.chunkSize =
+      Number.isFinite(chunkSize) && chunkSize > 0
+        ? Math.min(chunkSize, 65536)
+        : FILE_CHUNK_FALLBACK;
+    upload.savedAs =
+      ack && typeof ack.savedAs === 'string' ? ack.savedAs : upload.name;
+
+    let offset = 0;
+    while (offset < upload.size) {
+      checkUploadAbort(upload);
+      const cur = state.fileDC;
+      if (!cur || cur.readyState !== 'open') {
+        throw new Error('File channel closed');
+      }
+      if (cur.bufferedAmount > FILE_BUFFER_LIMIT) {
+        await waitBufferedLow(cur, upload);
+        checkUploadAbort(upload);
+        continue;
+      }
+      const end = Math.min(offset + upload.chunkSize, upload.size);
+      let buf;
+      try {
+        buf = await upload.file.slice(offset, end).arrayBuffer();
+      } catch (err) {
+        throw new Error('Failed to read local file');
+      }
+      checkUploadAbort(upload);
+      const cur2 = state.fileDC;
+      if (!cur2 || cur2.readyState !== 'open') {
+        throw new Error('File channel closed');
+      }
+      if (cur2.bufferedAmount > FILE_BUFFER_LIMIT) {
+        await waitBufferedLow(cur2, upload);
+        checkUploadAbort(upload);
+        continue;
+      }
+      cur2.send(buf);
+      offset = end;
+      upload.sent = offset;
+      updateUploadProgress(upload);
+    }
+    checkUploadAbort(upload);
+
+    const donePromise = waitForFileMessage(id, 'f_put_done', 120000);
+    if (!sendFileJSON({ t: 'f_put_end', id })) {
+      throw new Error('File channel closed');
+    }
+    const done = await donePromise;
+    checkUploadAbort(upload);
+    upload.finished = true;
+    const finalName =
+      (done && typeof done.name === 'string' && done.name) ||
+      upload.savedAs ||
+      upload.name;
+    showToast(`Uploaded ${finalName}`, 'ok');
+  } catch (err) {
+    if (upload.cancelled || (err && err.cancelled)) {
+      /* user cancelled */
+    } else if (upload.aborted) {
+      showToast(`Upload failed: ${upload.error || 'host error'}`, 'error', 4200);
+    } else {
+      showToast(
+        `Upload failed: ${err && err.message ? err.message : err}`,
+        'error',
+        4200
+      );
+    }
+  } finally {
+    if (state.activeUpload === upload) state.activeUpload = null;
+    if (upload.finished && state.filePanelOpen) requestFileList(false);
+    if (!state.activeUpload && !state.activeDownload) {
+      if (state.uploadQueue.length) processUploadQueue();
+      else hideFileTransferBar();
+    }
+  }
+}
+
+function queueFileUploads(fileList) {
+  const files = Array.from(fileList || []).filter(
+    (f) => f && typeof f.name === 'string'
+  );
+  if (!files.length) return;
+  if (!state.fileDC || state.fileDC.readyState !== 'open') {
+    showToast('File channel not ready', 'error', 3200);
+    return;
+  }
+  const maxBytes = Number(state.fileMaxBytes) || 0;
+  let queued = 0;
+  for (const file of files) {
+    if (maxBytes > 0 && file.size > maxBytes) {
+      showToast(
+        `${file.name} exceeds ${formatBytes(maxBytes)} limit`,
+        'error',
+        3600
+      );
+      continue;
+    }
+    state.uploadQueue.push(file);
+    queued += 1;
+  }
+  if (!queued) return;
+  if (!state.activeUpload && !state.activeDownload) {
+    processUploadQueue();
+  } else {
+    showToast(`Queued ${queued} file${queued === 1 ? '' : 's'}`);
+  }
+}
+
+function clearDownloadTimer(dl) {
+  if (dl && dl.timer) {
+    clearTimeout(dl.timer);
+    dl.timer = null;
+  }
+}
+
+function startDownload(name) {
+  if (!state.fileDC || state.fileDC.readyState !== 'open') {
+    showToast('File channel not ready', 'error', 3200);
+    return;
+  }
+  if (state.activeUpload || state.activeDownload) {
+    showToast('Another transfer is already in progress', 'error', 3200);
+    return;
+  }
+  const id = nextFileId('dl');
+  const dl = {
+    id,
+    name: typeof name === 'string' && name ? name : 'download',
+    size: 0,
+    received: 0,
+    chunkSize: FILE_CHUNK_FALLBACK,
+    chunks: [],
+    cancelled: false,
+    timer: null,
+    rateBps: 0,
+    startedAt: performance.now(),
+    lastTickAt: performance.now(),
+    lastTickBytes: 0,
+  };
+  state.activeDownload = dl;
+  showFileTransferBar(dl.name);
+  updateTransferProgress(dl.name, 0, 0, 0, 'Downloading');
+  dl.timer = setTimeout(() => {
+    if (state.activeDownload !== dl || dl.cancelled) return;
+    dl.timer = null;
+    dl.cancelled = true;
+    state.activeDownload = null;
+    dl.chunks = [];
+    hideFileTransferBar();
+    showToast(`Download timed out: ${dl.name}`, 'error', 4200);
+    processUploadQueue();
+  }, 20000);
+  if (!sendFileJSON({ t: 'f_get', id, name: dl.name })) {
+    clearDownloadTimer(dl);
+    state.activeDownload = null;
+    hideFileTransferBar();
+    showToast('Failed to start download', 'error', 3200);
+  }
+}
+
+function finishDownload(dl) {
+  clearDownloadTimer(dl);
+  const name = dl.name || 'download';
+  const chunks = dl.chunks;
+  dl.chunks = [];
+  state.activeDownload = null;
+  hideFileTransferBar();
+  try {
+    const blob = new Blob(chunks, { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        /* ignore */
+      }
+    }, 1500);
+  } catch (err) {
+    showToast('Failed to save downloaded file', 'error', 3600);
+    processUploadQueue();
+    return;
+  }
+  showToast(`Downloaded ${name}`, 'ok');
+  processUploadQueue();
+}
+
+function handleFileBinaryChunk(data) {
+  const dl = state.activeDownload;
+  if (!dl || dl.cancelled) return;
+  const view = new Uint8Array(data);
+  dl.chunks.push(view);
+  dl.received += view.byteLength;
+  updateDownloadProgress(dl);
+}
+
+function handleFileMessage(data) {
+  if (data instanceof ArrayBuffer) {
+    handleFileBinaryChunk(data);
+    return;
+  }
+  if (ArrayBuffer.isView(data)) {
+    const view = data;
+    const copy = view.buffer.slice(
+      view.byteOffset || 0,
+      (view.byteOffset || 0) + view.byteLength
+    );
+    handleFileBinaryChunk(copy);
+    return;
+  }
+  if (typeof data !== 'string') return;
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch (err) {
+    return;
+  }
+  if (!msg || typeof msg.t !== 'string') return;
+
+  switch (msg.t) {
+    case 'f_list_res': {
+      const maxBytes = Number(msg.maxBytes);
+      if (Number.isFinite(maxBytes) && maxBytes > 0) {
+        state.fileMaxBytes = maxBytes;
+      }
+      if (typeof msg.dir === 'string') state.fileDir = msg.dir;
+      state.fileList = Array.isArray(msg.files)
+        ? msg.files.filter((f) => f && typeof f.name === 'string')
+        : [];
+      renderFilePanelMeta();
+      renderFileList();
+      break;
+    }
+
+    case 'f_put_ack':
+      resolveFileWaiter(msg.id, 'f_put_ack', msg);
+      break;
+
+    case 'f_put_done':
+      resolveFileWaiter(msg.id, 'f_put_done', msg);
+      break;
+
+    case 'f_get_start': {
+      const dl = state.activeDownload;
+      if (!dl || msg.id !== dl.id) break;
+      clearDownloadTimer(dl);
+      if (typeof msg.name === 'string' && msg.name) dl.name = msg.name;
+      const size = Number(msg.size);
+      dl.size = Number.isFinite(size) && size > 0 ? size : 0;
+      const chunkSize = Number(msg.chunkSize);
+      dl.chunkSize =
+        Number.isFinite(chunkSize) && chunkSize > 0
+          ? Math.min(chunkSize, 65536)
+          : FILE_CHUNK_FALLBACK;
+      dl.received = 0;
+      dl.chunks = [];
+      dl.lastTickAt = performance.now();
+      dl.lastTickBytes = 0;
+      dl.rateBps = 0;
+      updateDownloadProgress(dl);
+      break;
+    }
+
+    case 'f_get_end': {
+      const dl = state.activeDownload;
+      if (!dl || msg.id !== dl.id) break;
+      clearDownloadTimer(dl);
+      const endSize = Number(msg.size);
+      const expected =
+        dl.size > 0
+          ? dl.size
+          : Number.isFinite(endSize) && endSize > 0
+            ? endSize
+            : dl.received;
+      if (expected > 0 && dl.received !== expected) {
+        dl.cancelled = true;
+        state.activeDownload = null;
+        dl.chunks = [];
+        hideFileTransferBar();
+        showToast(
+          `Download incomplete (${dl.received}/${expected} bytes)`,
+          'error',
+          4200
+        );
+        processUploadQueue();
+        break;
+      }
+      finishDownload(dl);
+      break;
+    }
+
+    case 'f_err': {
+      const errId = typeof msg.id === 'string' ? msg.id : '';
+      const code = typeof msg.code === 'string' ? msg.code : '';
+      const text =
+        typeof msg.message === 'string' && msg.message
+          ? msg.message
+          : code || 'transfer error';
+      const err = new Error(text);
+      err.code = code;
+      let matched = false;
+      if (errId) {
+        if (rejectFileWaiters(errId, err)) matched = true;
+        const up = state.activeUpload;
+        if (up && up.id === errId) {
+          matched = true;
+          up.aborted = true;
+          up.error = text;
+        }
+        const dl = state.activeDownload;
+        if (dl && dl.id === errId) {
+          matched = true;
+          clearDownloadTimer(dl);
+          dl.cancelled = true;
+          state.activeDownload = null;
+          dl.chunks = [];
+          hideFileTransferBar();
+          showToast(`Download failed: ${text}`, 'error', 4200);
+          processUploadQueue();
+        }
+      }
+      if (!matched) {
+        showToast(
+          `Transfer error${code ? ` (${code})` : ''}: ${text}`,
+          'error',
+          4200
+        );
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+function cancelActiveTransfer() {
+  if (state.activeUpload) {
+    const up = state.activeUpload;
+    up.cancelled = true;
+    state.activeUpload = null;
+    state.uploadQueue = [];
+    rejectFileWaiters(up.id, makeCancelledError());
+    sendFileJSON({ t: 'f_cancel', id: up.id });
+    hideFileTransferBar();
+    showToast('Upload cancelled');
+    processUploadQueue();
+    return;
+  }
+  if (state.activeDownload) {
+    const dl = state.activeDownload;
+    dl.cancelled = true;
+    clearDownloadTimer(dl);
+    state.activeDownload = null;
+    dl.chunks = [];
+    sendFileJSON({ t: 'f_cancel', id: dl.id });
+    hideFileTransferBar();
+    showToast('Download cancelled');
+    processUploadQueue();
+    return;
+  }
+  hideFileTransferBar();
+}
+
+function resetFileTransferState() {
+  for (const key of Array.from(filePending.keys())) {
+    const entry = filePending.get(key);
+    filePending.delete(key);
+    try {
+      entry.reject(makeCancelledError());
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  filePending.clear();
+  if (state.activeUpload) {
+    state.activeUpload.cancelled = true;
+  }
+  if (state.activeDownload) {
+    clearDownloadTimer(state.activeDownload);
+    state.activeDownload.cancelled = true;
+  }
+  state.activeUpload = null;
+  state.activeDownload = null;
+  state.uploadQueue = [];
+  state.fileList = [];
+  state.fileMaxBytes = 524288000;
+  state.fileDir = '';
+  state.filePanelOpen = false;
+  hideFileTransferBar();
+  if (els.fileDropZone) els.fileDropZone.classList.remove('drag-over');
+  if (els.filePanel) els.filePanel.classList.add('hidden');
+  if (els.btnFiles) els.btnFiles.classList.remove('active');
+  if (els.fileDirLabel) els.fileDirLabel.textContent = 'Shared folder';
+  if (els.fileLimitHint) {
+    els.fileLimitHint.textContent = 'Sent directly P2P to host shared folder';
+  }
+  if (els.fileListCount) els.fileListCount.textContent = '0';
+  if (els.fileList) {
+    els.fileList.innerHTML = '<div class="fp-empty">No files in shared folder yet.</div>';
+  }
+}
+
+/* =========================================================================
  * Event wiring
  * ========================================================================= */
 
@@ -2585,6 +3412,122 @@ function wireEvents() {
   els.btnDisconnect.addEventListener('click', () => {
     endSession('Disconnected', true);
   });
+
+  /* File transfer panel */
+  if (els.btnFiles) {
+    els.btnFiles.addEventListener('click', () => {
+      toggleFilePanel();
+      els.btnFiles.blur();
+    });
+  }
+  if (els.filePanel) {
+    const stopPanelEvent = (e) => e.stopPropagation();
+    for (const type of [
+      'pointerdown',
+      'pointerup',
+      'pointermove',
+      'pointercancel',
+      'mousedown',
+      'mouseup',
+      'mousemove',
+      'click',
+      'dblclick',
+      'contextmenu',
+      'wheel',
+      'touchstart',
+      'touchmove',
+      'touchend',
+      'keydown',
+      'keyup',
+      'keypress',
+    ]) {
+      els.filePanel.addEventListener(type, stopPanelEvent, {
+        passive: type !== 'wheel' && type !== 'touchstart' && type !== 'touchmove',
+      });
+    }
+    els.filePanel.addEventListener('wheel', (e) => e.preventDefault(), {
+      passive: false,
+    });
+    els.filePanel.addEventListener('dragover', (e) => e.preventDefault());
+    els.filePanel.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.fileDropZone) els.fileDropZone.classList.remove('drag-over');
+    });
+  }
+  if (els.btnFileClose) {
+    els.btnFileClose.addEventListener('click', () => setFilePanelOpen(false));
+  }
+  if (els.btnFileRefresh) {
+    els.btnFileRefresh.addEventListener('click', () => {
+      requestFileList(true);
+      els.btnFileRefresh.blur();
+    });
+  }
+  if (els.btnFileOpenDir) {
+    els.btnFileOpenDir.addEventListener('click', () => {
+      if (sendFileJSON({ t: 'f_open_dir' })) {
+        showToast('Opening host folder…', 'ok', 1800);
+      } else {
+        showToast('File channel not ready', 'error', 3000);
+      }
+      els.btnFileOpenDir.blur();
+    });
+  }
+  if (els.btnFileCancel) {
+    els.btnFileCancel.addEventListener('click', () => {
+      cancelActiveTransfer();
+    });
+  }
+  if (els.fileDropZone) {
+    els.fileDropZone.addEventListener('click', (e) => {
+      if (e.target === els.filePicker) return;
+      if (els.filePicker) els.filePicker.click();
+    });
+    els.fileDropZone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (els.filePicker) els.filePicker.click();
+      }
+    });
+    const onDragOver = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      } catch (err) {
+        /* ignore */
+      }
+      els.fileDropZone.classList.add('drag-over');
+    };
+    els.fileDropZone.addEventListener('dragenter', onDragOver);
+    els.fileDropZone.addEventListener('dragover', onDragOver);
+    els.fileDropZone.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      if (!e.relatedTarget || !els.fileDropZone.contains(e.relatedTarget)) {
+        els.fileDropZone.classList.remove('drag-over');
+      }
+    });
+    els.fileDropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      els.fileDropZone.classList.remove('drag-over');
+      const dt = e.dataTransfer;
+      if (dt && dt.files && dt.files.length) {
+        queueFileUploads(dt.files);
+      }
+    });
+  }
+  if (els.filePicker) {
+    els.filePicker.addEventListener('click', (e) => e.stopPropagation());
+    els.filePicker.addEventListener('change', () => {
+      const picked = els.filePicker.files
+        ? Array.from(els.filePicker.files)
+        : [];
+      els.filePicker.value = '';
+      if (picked.length) queueFileUploads(picked);
+    });
+  }
 
   /* Clipboard banner */
   els.btnClipCopy.addEventListener('click', async () => {
