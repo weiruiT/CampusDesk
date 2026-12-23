@@ -1268,7 +1268,7 @@ async function collectStats() {
         typeof inbound.packetsReceived === 'number'
           ? inbound.packetsReceived
           : 0,
-      dPkts,
+      dPkts: dPackets,
       lost:
         typeof inbound.packetsLost === 'number' ? inbound.packetsLost : 0,
       dLost,
