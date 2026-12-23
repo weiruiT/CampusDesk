@@ -124,6 +124,8 @@ const state = {
   touchMode: TOUCH_DEVICE ? 'trackpad' : 'direct',
   stickyMods: new Set(),
   liveKeyboard: false,
+  keyboardLocked: false,
+  remoteAltTabActive: false,
 
   rtt: null,
   fps: 0,
@@ -580,6 +582,8 @@ function closePeer() {
   state.fileDC = null;
   state.statsPrev = null;
   state.pendingCandidates = [];
+  state.keyboardLocked = false;
+  state.remoteAltTabActive = false;
   stopTimers();
   resetFileTransferState();
 
@@ -632,6 +636,7 @@ function endSession(reason, notifyServer = true) {
   if (!state.inSession && !state.pc) return;
 
   sendControl({ t: 'reset' });
+  unlockFullscreenKeyboard();
   if (notifyServer && state.hostId) {
     sendSignal({ type: 'disconnect', hostId: state.hostId });
   }
@@ -1196,6 +1201,15 @@ function updateHud() {
   const modeLabel = state.touchMode === 'trackpad' ? 'Trackpad' : 'Direct';
   els.hudMode.textContent = modeLabel;
   els.btnMode.textContent = `Mode: ${modeLabel}`;
+  if (isFullscreen()) {
+    els.btnFullscreen.textContent = state.keyboardLocked
+      ? 'Exit FS · Locked'
+      : 'Exit Fullscreen';
+    els.btnFullscreen.classList.add('active');
+  } else {
+    els.btnFullscreen.textContent = 'Fullscreen';
+    els.btnFullscreen.classList.remove('active');
+  }
   updateMonitorHud();
 }
 
@@ -1729,6 +1743,21 @@ function isFilePanelTarget(target) {
   return !!(active && els.filePanel.contains(active));
 }
 
+function isBrowserLocalShortcut(e, code) {
+  if (code === 'F11') return true;
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    (code === 'KeyW' ||
+      code === 'KeyT' ||
+      code === 'KeyN' ||
+      code === 'KeyL' ||
+      code === 'Tab')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function onKeyDown(e) {
   if (!state.inSession) return;
   if (isFilePanelTarget(e.target)) return;
@@ -1738,9 +1767,19 @@ function onKeyDown(e) {
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
+  const code = e.code || e.key || '';
+  if (e.altKey && !e.ctrlKey && !e.metaKey && code === 'Backquote') {
+    e.preventDefault();
+    e.stopPropagation();
+    state.remoteAltTabActive = true;
+    sendControl({ t: 'kb', code: 'Tab', vk: 9, d: 1 });
+    return;
+  }
+  if (!state.keyboardLocked && !isFullscreen() && isBrowserLocalShortcut(e, code)) {
+    return;
+  }
   e.preventDefault();
   if (e.repeat) return;
-  const code = e.code || e.key || '';
   if (!code) return;
   const vk = codeToVk(code, e.keyCode);
   sendControl({ t: 'kb', code, vk, d: 1 });
@@ -1752,8 +1791,20 @@ function onKeyUp(e) {
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
-  e.preventDefault();
   const code = e.code || e.key || '';
+  if (code === 'Backquote' && state.remoteAltTabActive) {
+    e.preventDefault();
+    e.stopPropagation();
+    sendControl({ t: 'kb', code: 'Tab', vk: 9, d: 0 });
+    return;
+  }
+  if (!state.keyboardLocked && !isFullscreen() && isBrowserLocalShortcut(e, code)) {
+    return;
+  }
+  e.preventDefault();
+  if (code === 'AltLeft' || code === 'AltRight') {
+    state.remoteAltTabActive = false;
+  }
   if (!code) return;
   const vk = codeToVk(code, e.keyCode);
   sendControl({ t: 'kb', code, vk, d: 0 });
@@ -3336,6 +3387,8 @@ function wireEvents() {
 
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   els.remoteVideo.addEventListener('resize', onRemoteVideoResize);
   els.remoteVideo.addEventListener('loadedmetadata', onRemoteVideoResize);
@@ -3667,6 +3720,67 @@ function wireEvents() {
 /* =========================================================================
  * Fullscreen & init
  * ========================================================================= */
+
+function isFullscreen() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function lockFullscreenKeyboard() {
+  if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+    let lockPromise;
+    try {
+      lockPromise = Promise.resolve(navigator.keyboard.lock());
+    } catch (err) {
+      lockPromise = Promise.reject(err);
+    }
+    lockPromise.then(
+      () => {
+        state.keyboardLocked = true;
+        updateHud();
+        showToast(
+          '全屏键盘已锁定（长按 Esc 退全屏 · Alt+~ 切远程窗口）',
+          'ok',
+          3200
+        );
+      },
+      () => {
+        state.keyboardLocked = false;
+        updateHud();
+        showToast(
+          '全屏已开启（Alt+~ 切远程窗口；加 -Https 可锁定 Ctrl+W/Win）',
+          '',
+          3400
+        );
+      }
+    );
+  } else {
+    state.keyboardLocked = false;
+    updateHud();
+    showToast('全屏已开启（Alt+~ 可切换远程窗口）', '', 2600);
+  }
+}
+
+function unlockFullscreenKeyboard() {
+  if (navigator.keyboard && typeof navigator.keyboard.unlock === 'function') {
+    try {
+      navigator.keyboard.unlock();
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  state.keyboardLocked = false;
+  state.remoteAltTabActive = false;
+  if (state.inSession) sendControl({ t: 'reset' });
+  updateHud();
+}
+
+function onFullscreenChange() {
+  if (isFullscreen()) {
+    if (state.inSession) lockFullscreenKeyboard();
+  } else {
+    unlockFullscreenKeyboard();
+  }
+}
 
 function toggleFullscreen() {
   const doc = document;

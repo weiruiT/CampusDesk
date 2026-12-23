@@ -316,6 +316,9 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   border-color: var(--warm-border);
   color: var(--warm-text);
 }
+#btnFullscreen.active {
+  font-weight: 600;
+}
 .hud-btn.screen {
   background: var(--warm-wash);
   border-color: var(--warm-border);

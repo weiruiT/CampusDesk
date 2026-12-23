@@ -122,6 +122,7 @@ add_executable(campusdesk_host
     src/input/win_input.cpp
     src/rtc/rtc_session.cpp
     src/transfer/file_transfer.cpp
+    src/ui/tray_icon.cpp
 )
 
 target_compile_features(campusdesk_host PRIVATE cxx_std_20)

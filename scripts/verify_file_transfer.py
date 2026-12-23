@@ -914,6 +914,7 @@ async def run_verification() -> int:
             "--transfer-dir",
             str(tmp_transfer_dir),
             "--no-notify",
+            "--no-tray",
         ]
         print("[2/6] Starting real C++ host ...")
         host_proc = launch(host_cmd)

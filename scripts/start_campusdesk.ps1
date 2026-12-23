@@ -578,9 +578,26 @@ try {
                 break
             }
             if ($hostProc -and $hostProc.HasExited) {
-                Write-Host ("[CampusDesk] Host exited with code {0}." -f (Get-ExitCodeText $hostProc)) -ForegroundColor Yellow
-                $exitCode = 1
-                break
+                $hostExitCode = $null
+                try {
+                    $hostProc.Refresh()
+                    $hostExitCode = $hostProc.ExitCode
+                } catch {
+                    $hostExitCode = $null
+                }
+                if ($hostExitCode -eq 0) {
+                    Write-Host "[CampusDesk] Host exited cleanly (e.g. from system tray) — stopping signaling server ..." -ForegroundColor Cyan
+                    $exitCode = 0
+                    break
+                } elseif ($hostExitCode -eq 2) {
+                    Write-Host "[CampusDesk] Another CampusDesk Host is already running (check the system tray icon, or run .\scripts\stop_campusdesk.ps1)." -ForegroundColor Yellow
+                    $exitCode = 0
+                    break
+                } else {
+                    Write-Host ("[CampusDesk] Host exited with code {0}." -f (Get-ExitCodeText $hostProc)) -ForegroundColor Red
+                    $exitCode = 1
+                    break
+                }
             }
         }
     } else {

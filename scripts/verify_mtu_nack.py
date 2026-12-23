@@ -582,6 +582,7 @@ async def run_verification() -> int:
             HOST_ID,
             "--name",
             HOST_NAME,
+            "--no-tray",
             "--verbose",
         ]
         host_proc = launch(host_cmd)

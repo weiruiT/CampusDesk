@@ -33,6 +33,7 @@
 #include "input/win_input.h"
 #include "rtc/rtc_session.h"
 #include "transfer/file_transfer.h"
+#include "ui/tray_icon.h"
 
 namespace {
 
@@ -56,6 +57,8 @@ struct Options {
     bool selfTest = false;
     bool verbose = false;
     bool notify = true;
+    bool enableTray = true;
+    bool allowMultiple = false;
     bool insecureTls = false;
     std::string caCert;
 };
@@ -310,6 +313,8 @@ void printUsage(const char* exe) {
         "  --transfer-dir <path> Directory for received files (default system transfer folder)\n"
         "  --max-file-mb <n>  Maximum accepted file size in MB, 1-2048 (default 500)\n"
         "  --no-notify        Disable Windows desktop tray notifications\n"
+        "  --no-tray          Disable persistent system tray icon and single-instance guard\n"
+        "  --allow-multiple   Allow multiple host instances (skip single-instance mutex)\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
         "  --ca-cert <path>   PEM file with CA certificate to trust for wss://\n"
@@ -411,6 +416,10 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             opt.maxFileMb = std::clamp(std::atoi(value.c_str()), 1, 2048);
         } else if (arg == "--no-notify") {
             opt.notify = false;
+        } else if (arg == "--no-tray") {
+            opt.enableTray = false;
+        } else if (arg == "--allow-multiple") {
+            opt.allowMultiple = true;
         } else if (arg == "--stun") {
             if (!needValue()) return false;
             splitStun(value);
@@ -980,6 +989,16 @@ struct TimerResolutionGuard {
     TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
 };
 
+struct SingletonMutexGuard {
+    HANDLE handle = nullptr;
+    SingletonMutexGuard() = default;
+    ~SingletonMutexGuard() {
+        if (handle) CloseHandle(handle);
+    }
+    SingletonMutexGuard(const SingletonMutexGuard&) = delete;
+    SingletonMutexGuard& operator=(const SingletonMutexGuard&) = delete;
+};
+
 int main(int argc, char** argv) {
     TimerResolutionGuard timerGuard;
     SetConsoleOutputCP(CP_UTF8);
@@ -997,7 +1016,23 @@ int main(int argc, char** argv) {
     if (!parseArgs(static_cast<int>(utf8Args.size()), utf8Argv.data(), opt)) {
         return 2;
     }
-    if (opt.selfTest) opt.notify = false;
+    if (opt.selfTest) {
+        opt.notify = false;
+        opt.enableTray = false;
+    }
+
+    SingletonMutexGuard singletonGuard;
+    if (!opt.selfTest && opt.enableTray && !opt.allowMultiple) {
+        singletonGuard.handle = CreateMutexW(nullptr, FALSE, L"Local\\CampusDeskHostSingleton");
+        if (singletonGuard.handle && GetLastError() == ERROR_ALREADY_EXISTS) {
+            std::fprintf(stderr,
+                         "[host] Another CampusDesk Host is already running (check the system tray "
+                         "icon, or run scripts\\stop_campusdesk.ps1). Pass --allow-multiple to "
+                         "override.\n");
+            std::fflush(stderr);
+            return 2;
+        }
+    }
 
     if (opt.verbose) {
         rtc::InitLogger(rtc::LogLevel::Verbose);
@@ -1022,6 +1057,9 @@ int main(int argc, char** argv) {
             ? FileTransferManager::defaultTransferDir()
             : std::filesystem::path(utf8ToWide(opt.transferDir));
     const std::string transferDirUtf8 = wideToUtf8(resolvedTransferDir.wstring());
+
+    TrayIcon trayIcon;
+    std::atomic<bool> disconnectAllRequested{false};
 
     diagOpen("logs/host_diag.log");
     diagWriteLine("START hostId=%s name=\"%s\" server=%s fps=%d bitrate=%d monitor=%d maxClients=%d notify=%d",
@@ -1106,6 +1144,51 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, bool> connectedNotified;
     int activeMonitor = opt.monitor;
     std::atomic<int> requestedMonitor{-1};
+
+    auto refreshTrayStatus = [&]() {
+        if (!trayIcon.isRunning()) return;
+        int activeCount = 0;
+        std::string summary;
+        for (const auto& kv : sessions) {
+            if (!kv.second || kv.second->isClosed()) continue;
+            ++activeCount;
+            auto ipIt = clientIps.find(kv.first);
+            const std::string& label =
+                (ipIt != clientIps.end() && !ipIt->second.empty()) ? ipIt->second : kv.first;
+            if (!summary.empty()) summary += ", ";
+            summary += label;
+        }
+        trayIcon.updateStatus(activeCount, opt.maxClients, summary);
+    };
+
+    auto notifyUser = [&](const std::wstring& title, const std::wstring& body, bool warning) {
+        if (!opt.notify) return;
+        if (trayIcon.isRunning()) {
+            trayIcon.showNotification(title, body, warning);
+            return;
+        }
+        showDesktopNotification(title, body, warning);
+    };
+
+    if (opt.enableTray) {
+        TrayIcon::Callbacks trayCb;
+        trayCb.onOpenTransferDir = [&resolvedTransferDir]() {
+            std::error_code ec;
+            std::filesystem::create_directories(resolvedTransferDir, ec);
+            ShellExecuteW(nullptr, L"open", resolvedTransferDir.c_str(), nullptr, nullptr,
+                          SW_SHOWNORMAL);
+        };
+        trayCb.onDisconnectAll = [&disconnectAllRequested]() {
+            disconnectAllRequested.store(true);
+        };
+        trayCb.onExitRequested = []() { g_running.store(false); };
+        if (trayIcon.start(opt.maxClients, std::move(trayCb))) {
+            logLine("tray icon ready (maxClients=%d)", opt.maxClients);
+            refreshTrayStatus();
+        } else {
+            logLine("tray icon failed to start; continuing without persistent tray");
+        }
+    }
 
     auto removeFileManager = [&](const std::string& clientId) {
         auto ftIt = fileManagers.find(clientId);
@@ -1237,7 +1320,7 @@ int main(int argc, char** argv) {
         const std::wstring body = L"来源: " + utf8ToWide(label) + L"  当前在线: " +
                                   std::to_wstring(sessions.size()) + L"/" +
                                   std::to_wstring(opt.maxClients);
-        showDesktopNotification(L"CampusDesk — 远控设备已断开", body, false);
+        notifyUser(L"CampusDesk — 远控设备已断开", body, false);
     };
 
     auto purgeClosedSessions = [&]() {
@@ -1259,6 +1342,9 @@ int main(int argc, char** argv) {
         }
         for (const auto& c : closedClients) {
             notifyDisconnected(c.first, c.second);
+        }
+        if (!closedClients.empty()) {
+            refreshTrayStatus();
         }
     };
 
@@ -1329,7 +1415,7 @@ int main(int argc, char** argv) {
                         L"来源: " + utf8ToWide(clientLabel) + L"  当前在线: " +
                         std::to_wstring(activeCount) + L"/" +
                         std::to_wstring(opt.maxClients) + L" (已拒绝)";
-                    showDesktopNotification(L"CampusDesk — 已拒绝超限连接", body, true);
+                    notifyUser(L"CampusDesk — 已拒绝超限连接", body, true);
                 }
                 return;
             }
@@ -1361,7 +1447,7 @@ int main(int argc, char** argv) {
                     auto s = weakSession.lock();
                     return s ? s->fileBufferedAmount() : 0;
                 };
-                ftCb.onFileReceived = [clientId, notify = opt.notify](
+                ftCb.onFileReceived = [clientId, notify = opt.notify, &notifyUser](
                                           const std::string& name, uint64_t size,
                                           const std::string& dir) {
                     logLine("client %s received file \"%s\" (%s / %llu bytes) -> %s",
@@ -1375,7 +1461,7 @@ int main(int argc, char** argv) {
                         const std::wstring body = L"文件: " + utf8ToWide(name) + L"  大小: " +
                                                   formatByteSize(size) + L"  保存至: " +
                                                   utf8ToWide(dir);
-                        showDesktopNotification(L"CampusDesk — 已收到文件", body, false);
+                        notifyUser(L"CampusDesk — 已收到文件", body, false);
                     }
                 };
                 auto ftManager = std::make_shared<FileTransferManager>(
@@ -1399,6 +1485,7 @@ int main(int argc, char** argv) {
                 clientIps.erase(clientId);
                 removeFileManager(clientId);
             }
+            refreshTrayStatus();
         } else if (type == "answer") {
             const std::string clientId = j.value("clientId", std::string());
             const std::string sdp = j.value("sdp", std::string());
@@ -1432,6 +1519,7 @@ int main(int argc, char** argv) {
                 clientIps.erase(clientId);
                 input.releaseAll();
                 notifyDisconnected(clientId, ip);
+                refreshTrayStatus();
             }
         } else if (type == "ws_ping") {
             queueSignal(nlohmann::json{{"type", "ws_pong"}});
@@ -1501,6 +1589,7 @@ int main(int argc, char** argv) {
             ws.reset();
         }
         closeAllSessions();
+        refreshTrayStatus();
         {
             std::lock_guard<std::mutex> lk(signalMutex);
             signalQueue.clear();
@@ -1785,11 +1874,21 @@ int main(int argc, char** argv) {
         processWsEvents();
         flushSignals();
         purgeClosedSessions();
+        if (disconnectAllRequested.exchange(false)) {
+            logLine("tray: disconnect all requested");
+            closeAllSessions();
+            input.releaseAll();
+            clientIps.clear();
+            connectedNotified.clear();
+            refreshTrayStatus();
+            notifyUser(L"CampusDesk — 已断开全部连接", L"已断开全部远程控制连接", false);
+        }
         // Notify once per client when its video track becomes open.
         for (auto& kv : sessions) {
             if (kv.second->isClosed() || !kv.second->isVideoOpen()) continue;
             if (connectedNotified.count(kv.first)) continue;
             connectedNotified[kv.first] = true;
+            refreshTrayStatus();
             if (!opt.notify) continue;
             auto ipIt = clientIps.find(kv.first);
             const std::string label =
@@ -1797,7 +1896,7 @@ int main(int argc, char** argv) {
             const std::wstring body = L"来源: " + utf8ToWide(label) + L"  当前在线: " +
                                       std::to_wstring(sessions.size()) + L"/" +
                                       std::to_wstring(opt.maxClients);
-            showDesktopNotification(L"CampusDesk — 远控设备已连入", body, false);
+            notifyUser(L"CampusDesk — 远控设备已连入", body, false);
         }
         checkResync();
 
@@ -2073,6 +2172,7 @@ int main(int argc, char** argv) {
     }
     closeAllSessions();
     input.releaseAll();
+    trayIcon.stop();
     encoder.shutdown();
     capture.shutdown();
     if (coInit) CoUninitialize();
