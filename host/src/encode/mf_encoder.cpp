@@ -1,5 +1,7 @@
 #include "encode/mf_encoder.h"
 
+#include <emmintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -171,8 +173,28 @@ inline uint8_t clampU8(int v, int lo, int hi) {
 }
 
 // Fast BT.709 limited-range BGRA -> NV12 conversion.
+// SSE2 path processes 8 columns x 2 rows (16 pixels) per iteration; a scalar
+// tail handles any width not divisible by 8.
 void bgraToNv12(const uint8_t* src, int srcStride, int width, int height, uint8_t* dstY,
                 uint8_t* dstUV) {
+    const __m128i maskFF = _mm_set1_epi32(0x000000FF);
+    const __m128i c47 = _mm_set1_epi16(47);
+    const __m128i c157 = _mm_set1_epi16(157);
+    const __m128i c16 = _mm_set1_epi16(16);
+    const __m128i cOne = _mm_set1_epi16(1);
+    const __m128i cZero = _mm_setzero_si128();
+    const __m128i yMin = _mm_set1_epi16(16);
+    const __m128i yMax = _mm_set1_epi16(235);
+    const __m128i uvMin = _mm_set1_epi16(16);
+    const __m128i uvMax = _mm_set1_epi16(240);
+    const __m128i biasUV = _mm_set1_epi32(512);
+    const __m128i roundUV = _mm_set1_epi32(128);
+    // Signed 16-bit coefficient pairs packed into 32-bit lanes for PMADDWD.
+    const __m128i cU_rg = _mm_set1_epi32(static_cast<int>(0x0000FFE6u | (0x0000FFA9u << 16))); // -26,-87
+    const __m128i cV_rg = _mm_set1_epi32(static_cast<int>(0x00000070u | (0x0000FF9Bu << 16))); // 112,-101
+    const __m128i cU_b = _mm_set1_epi32(112);
+    const __m128i cV_b = _mm_set1_epi32(static_cast<int>(0x0000FFF5u)); // -11
+
     for (int y = 0; y < height; y += 2) {
         const uint8_t* row0 = src + static_cast<size_t>(y) * static_cast<size_t>(srcStride);
         const uint8_t* row1 = row0 + srcStride;
@@ -180,7 +202,87 @@ void bgraToNv12(const uint8_t* src, int srcStride, int width, int height, uint8_
         uint8_t* yRow1 = yRow0 + width;
         uint8_t* uvRow = dstUV + static_cast<size_t>(y / 2) * static_cast<size_t>(width);
 
-        for (int x = 0; x < width; x += 2) {
+        int x = 0;
+        for (; x + 8 <= width; x += 8) {
+            const size_t inOff = static_cast<size_t>(x) * 4;
+            const __m128i p0a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + inOff));
+            const __m128i p0b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + inOff + 16));
+            const __m128i p1a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + inOff));
+            const __m128i p1b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + inOff + 16));
+
+            // Deinterleave BGRA into 8x16-bit B/G/R lanes per row.
+            const __m128i B0 = _mm_packs_epi32(_mm_and_si128(p0a, maskFF),
+                                               _mm_and_si128(p0b, maskFF));
+            const __m128i G0 = _mm_packs_epi32(
+                _mm_and_si128(_mm_srli_epi32(p0a, 8), maskFF),
+                _mm_and_si128(_mm_srli_epi32(p0b, 8), maskFF));
+            const __m128i R0 = _mm_packs_epi32(
+                _mm_and_si128(_mm_srli_epi32(p0a, 16), maskFF),
+                _mm_and_si128(_mm_srli_epi32(p0b, 16), maskFF));
+
+            const __m128i B1 = _mm_packs_epi32(_mm_and_si128(p1a, maskFF),
+                                               _mm_and_si128(p1b, maskFF));
+            const __m128i G1 = _mm_packs_epi32(
+                _mm_and_si128(_mm_srli_epi32(p1a, 8), maskFF),
+                _mm_and_si128(_mm_srli_epi32(p1b, 8), maskFF));
+            const __m128i R1 = _mm_packs_epi32(
+                _mm_and_si128(_mm_srli_epi32(p1a, 16), maskFF),
+                _mm_and_si128(_mm_srli_epi32(p1b, 16), maskFF));
+
+            // Y = clamp(((47R + 157G + 16B) >> 8) + 16, 16, 235).
+            const __m128i ySum0 = _mm_add_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(R0, c47), _mm_mullo_epi16(G0, c157)),
+                _mm_mullo_epi16(B0, c16));
+            const __m128i ySum1 = _mm_add_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(R1, c47), _mm_mullo_epi16(G1, c157)),
+                _mm_mullo_epi16(B1, c16));
+
+            __m128i y0 = _mm_add_epi16(_mm_srli_epi16(ySum0, 8), c16);
+            y0 = _mm_max_epi16(_mm_min_epi16(y0, yMax), yMin);
+            __m128i y1 = _mm_add_epi16(_mm_srli_epi16(ySum1, 8), c16);
+            y1 = _mm_max_epi16(_mm_min_epi16(y1, yMax), yMin);
+
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(yRow0 + x),
+                             _mm_packus_epi16(y0, y0));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(yRow1 + x),
+                             _mm_packus_epi16(y1, y1));
+
+            // Horizontal 2-pixel sums then vertical sum => 4x32-bit 2x2 block sums.
+            const __m128i rSum = _mm_add_epi32(_mm_madd_epi16(R0, cOne),
+                                               _mm_madd_epi16(R1, cOne));
+            const __m128i gSum = _mm_add_epi32(_mm_madd_epi16(G0, cOne),
+                                               _mm_madd_epi16(G1, cOne));
+            const __m128i bSum = _mm_add_epi32(_mm_madd_epi16(B0, cOne),
+                                               _mm_madd_epi16(B1, cOne));
+
+            const __m128i r16 = _mm_packs_epi32(rSum, rSum);
+            const __m128i g16 = _mm_packs_epi32(gSum, gSum);
+            const __m128i b16 = _mm_packs_epi32(bSum, bSum);
+
+            const __m128i rg = _mm_unpacklo_epi16(r16, g16);
+            const __m128i bz = _mm_unpacklo_epi16(b16, cZero);
+
+            const __m128i uTerm = _mm_add_epi32(_mm_madd_epi16(rg, cU_rg),
+                                                _mm_madd_epi16(bz, cU_b));
+            const __m128i vTerm = _mm_add_epi32(_mm_madd_epi16(rg, cV_rg),
+                                                _mm_madd_epi16(bz, cV_b));
+
+            const __m128i u32 = _mm_add_epi32(
+                _mm_srai_epi32(_mm_add_epi32(uTerm, biasUV), 10), roundUV);
+            const __m128i v32 = _mm_add_epi32(
+                _mm_srai_epi32(_mm_add_epi32(vTerm, biasUV), 10), roundUV);
+
+            __m128i u16 = _mm_packs_epi32(u32, u32);
+            u16 = _mm_max_epi16(_mm_min_epi16(u16, uvMax), uvMin);
+            __m128i v16 = _mm_packs_epi32(v32, v32);
+            v16 = _mm_max_epi16(_mm_min_epi16(v16, uvMax), uvMin);
+
+            const __m128i uv16 = _mm_unpacklo_epi16(u16, v16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(uvRow + x),
+                             _mm_packus_epi16(uv16, uv16));
+        }
+
+        for (; x + 2 <= width; x += 2) {
             const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4;
             const uint8_t* p01 = p00 + 4;
             const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4;
@@ -499,20 +601,38 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
     }
 
     const ULONG bitrateBps = static_cast<ULONG>(cfg.bitrateKbps) * 1000u;
+    const ULONG maxBitrateBps =
+        static_cast<ULONG>((static_cast<unsigned long long>(bitrateBps) * 3ull) / 2ull);
 
     // Low latency, no B-frames for screen sharing responsiveness.
     setCodecValue(api, CODECAPI_AVLowLatencyMode, makeVariantBool(TRUE));
     setCodecValue(api, CODECAPI_AVEncMPVDefaultBPictureCount, makeVariantUI4(0));
     // Constrained Baseline (profile-level-id=42e01f) disables CABAC.
     setCodecValue(api, CODECAPI_AVEncH264CABACEnable, makeVariantBool(FALSE));
-    setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
-                  makeVariantUI4(eAVEncCommonRateControlMode_CBR));
-    setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
-    setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
-    setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(std::max<ULONG>(100000, bitrateBps / 2)));
-    // Periodic keyframe every ~2 seconds in addition to explicit PLI/kf requests.
+
+    // Prefer LowDelayVBR so static->motion transitions on screen content do
+    // not spike QP; fall back to strict CBR if the MFT rejects the mode.
+    VARIANT vMode = makeVariantUI4(eAVEncCommonRateControlMode_LowDelayVBR);
+    HRESULT hrMode = api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vMode);
+    VariantClear(&vMode);
+    if (SUCCEEDED(hrMode)) {
+        setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
+        setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(maxBitrateBps));
+        MF_DEBUG("rate control: LowDelayVBR mean=%lu max=%lu", bitrateBps, maxBitrateBps);
+    } else {
+        MF_DEBUG("LowDelayVBR rejected hr=0x%08lX, falling back to CBR",
+                 static_cast<unsigned long>(hrMode));
+        setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                      makeVariantUI4(eAVEncCommonRateControlMode_CBR));
+        setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
+        setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
+        setCodecValue(api, CODECAPI_AVEncCommonBufferSize,
+                      makeVariantUI4(std::max<ULONG>(100000, bitrateBps / 2)));
+    }
+    // Keyframe every ~1 second at max FPS in addition to explicit PLI/kf
+    // requests, keeping recovery fast on mostly-static screens.
     setCodecValue(api, CODECAPI_AVEncMPVGOPSize,
-                  makeVariantUI4(static_cast<ULONG>(std::max(15, m_fps * 2))));
+                  makeVariantUI4(static_cast<ULONG>(std::max(30, m_fps))));
 }
 
 void MfEncoder::queryOutputInfo() {
@@ -856,9 +976,13 @@ bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, b
         if (error) *error = hresultToString("IMFMediaBuffer::Lock", hr);
         return false;
     }
+    const auto convertStart = std::chrono::steady_clock::now();
     bgraToNv12(bgra, stride, m_width, m_height, dst, dst + ySize);
     inBuffer->Unlock();
     inBuffer->SetCurrentLength(static_cast<DWORD>(nv12Size));
+    m_lastConvertMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - convertStart)
+            .count();
 
     Microsoft::WRL::ComPtr<IMFSample> inSample;
     hr = MFCreateSample(&inSample);
@@ -888,6 +1012,7 @@ bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, b
                 return false;
             }
         }
+        const auto encodeStart = std::chrono::steady_clock::now();
         hr = m_mft->ProcessInput(0, inSample.Get(), 0);
         MF_DEBUG("ProcessInput hr=0x%08lX", static_cast<unsigned long>(hr));
         if (FAILED(hr)) {
@@ -896,7 +1021,11 @@ bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, b
         }
         m_needInputPending = false;
 
-        const bool got = waitForOutput(500, out, error);
+        const bool got = waitForOutput(250, out, error);
+        m_lastEncodeMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                      encodeStart)
+                .count();
         if (m_codecApi) {
             VARIANT off = makeVariantUI4(0);
             m_codecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &off);
@@ -911,6 +1040,7 @@ bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, b
     }
 
     // Synchronous MFT path.
+    const auto encodeStart = std::chrono::steady_clock::now();
     hr = m_mft->ProcessInput(0, inSample.Get(), 0);
     if (FAILED(hr)) {
         if (error) *error = hresultToString("ProcessInput", hr);
@@ -918,6 +1048,9 @@ bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, b
     }
     bool gotOutput = false;
     const bool drained = drainOutput(out, gotOutput, error);
+    m_lastEncodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encodeStart)
+            .count();
     if (m_codecApi) {
         VARIANT off = makeVariantUI4(0);
         m_codecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &off);

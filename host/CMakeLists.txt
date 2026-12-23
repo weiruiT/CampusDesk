@@ -143,6 +143,8 @@ target_link_libraries(campusdesk_host PRIVATE
     nlohmann_json::nlohmann_json
     d3d11
     dxgi
+    gdi32
+    winmm
     mfplat
     mfuuid
     mf

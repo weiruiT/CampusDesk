@@ -1,6 +1,7 @@
 #include "capture/dxgi_capture.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -238,6 +239,7 @@ bool DxgiCapture::createStagingTexture(std::string* error) {
     m_hasPointerShape = false;
     m_pointerPosValid = false;
     m_pointerVisible = false;
+    captureInitialSnapshot();
     return true;
 }
 
@@ -308,6 +310,8 @@ void DxgiCapture::releaseDuplication() {
     m_hasPointerShape = false;
     m_pointerPosValid = false;
     m_pointerVisible = false;
+    m_hasInitialFrame = false;
+    m_initialCursorApplied = false;
 }
 
 void DxgiCapture::releaseAll() {
@@ -318,6 +322,85 @@ void DxgiCapture::releaseAll() {
 }
 
 void DxgiCapture::shutdown() { releaseAll(); }
+
+bool DxgiCapture::captureSnapshotViaGdi() {
+    if (m_width <= 0 || m_height <= 0) {
+        return false;
+    }
+    const size_t rowBytes = static_cast<size_t>(m_width) * 4;
+    const size_t total = rowBytes * static_cast<size_t>(m_height);
+    if (total == 0) {
+        return false;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) {
+        return false;
+    }
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc) {
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = m_width;
+    bmi.bmiHeader.biHeight = -m_height; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    if (dib && bits) {
+        HGDIOBJ old = SelectObject(memDc, dib);
+        if (old && old != HGDI_ERROR) {
+            if (BitBlt(memDc, 0, 0, m_width, m_height, screenDc, m_rect.left, m_rect.top,
+                       SRCCOPY | CAPTUREBLT)) {
+                GdiFlush();
+                if (m_frame.size() != total) {
+                    m_frame.resize(total);
+                }
+                std::memcpy(m_frame.data(), bits, total);
+                ok = true;
+            }
+            SelectObject(memDc, old);
+        }
+    }
+    if (dib) {
+        DeleteObject(dib);
+    }
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+    return ok;
+}
+
+bool DxgiCapture::captureInitialSnapshot() {
+    m_hasInitialFrame = false;
+    m_initialCursorApplied = false;
+    if (m_capturingInitial || !m_duplication || m_width <= 0 || m_height <= 0) {
+        return false;
+    }
+    m_capturingInitial = true;
+
+    FrameView view;
+    std::string err;
+    const CaptureResult res = acquireFrame(30, view, &err);
+    bool ok = false;
+    if (res == CaptureResult::Frame && view.data == m_frame.data() &&
+        view.width == m_width && view.height == m_height) {
+        ok = true;
+        m_initialCursorApplied = true;
+    } else if (captureSnapshotViaGdi()) {
+        ok = true;
+    }
+
+    m_capturingInitial = false;
+    m_hasInitialFrame = ok;
+    return ok;
+}
 
 CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::string* error) {
     if (!m_duplication) {
@@ -339,6 +422,26 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
     HRESULT hr = m_duplication->AcquireNextFrame(static_cast<UINT>(std::max(0, timeoutMs)),
                                                  &frameInfo, &desktopResource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (m_hasInitialFrame && !m_frame.empty()) {
+            m_hasInitialFrame = false;
+            const auto start = std::chrono::steady_clock::now();
+            if (!m_initialCursorApplied) {
+                compositeCursor(m_frame, m_width, m_height);
+            }
+            m_initialCursorApplied = false;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            out.data = m_frame.data();
+            out.width = m_width;
+            out.height = m_height;
+            out.stride = m_width * 4;
+            out.qpc = qpc.QuadPart;
+            m_lastCaptureMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                    .count();
+            ++m_frameCount;
+            return CaptureResult::Frame;
+        }
         return CaptureResult::Timeout;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
@@ -360,6 +463,8 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
     }
 
     auto releaseFrameGuard = [this]() { m_duplication->ReleaseFrame(); };
+    m_hasInitialFrame = false;
+    m_initialCursorApplied = false;
 
     // Cursor shape update (must be queried while we own the frame).
     if (frameInfo.PointerShapeBufferSize > 0) {
@@ -423,6 +528,7 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
     m_context->CopyResource(m_staging.Get(), desktopTexture.Get());
     releaseFrameGuard();
 
+    const auto captureStart = std::chrono::steady_clock::now();
     D3D11_MAPPED_SUBRESOURCE mapped{};
     hr = m_context->Map(m_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) {
@@ -521,6 +627,9 @@ CaptureResult DxgiCapture::acquireFrame(int timeoutMs, FrameView& out, std::stri
         }
     }
     m_context->Unmap(m_staging.Get(), 0);
+    m_lastCaptureMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - captureStart)
+            .count();
 
     // Composite the hardware cursor in logical upright coordinates after rotation.
     compositeCursor(m_frame, outW, outH);

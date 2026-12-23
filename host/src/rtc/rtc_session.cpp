@@ -59,6 +59,26 @@ std::string dumpJson(const nlohmann::json& j) {
 constexpr const char* kH264Fmtp =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 
+// True when the Annex-B access unit contains an IDR slice (NAL type 5).
+bool looksLikeKeyframe(const uint8_t* data, size_t size) {
+    size_t i = 0;
+    while (i + 3 <= size) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            const size_t pos = i + 3;
+            if (pos < size && (data[pos] & 0x1F) == 5) return true;
+            i = pos;
+        } else if (i + 4 <= size && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 &&
+                   data[i + 3] == 1) {
+            const size_t pos = i + 4;
+            if (pos < size && (data[pos] & 0x1F) == 5) return true;
+            i = pos;
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
 const char* stateName(rtc::PeerConnection::State state) {
     switch (state) {
         case rtc::PeerConnection::State::New: return "New";
@@ -231,8 +251,11 @@ bool RtcSession::start() {
             }
         });
         packetizer->addToChain(pliHandler);
-        auto pacingHandler = std::make_shared<rtc::PacingHandler>(25'000'000.0,
-                                                                  std::chrono::milliseconds(2));
+        // 80 Mbps, 5ms interval -> 50KB budget per tick. A 90KB keyframe spreads
+        // over ~2 ticks (~10ms) to avoid a UDP microburst, yet even a 15ms OS
+        // tick delay still allows ~26 Mbps, so the encoder is never starved.
+        auto pacingHandler = std::make_shared<rtc::PacingHandler>(80'000'000.0,
+                                                                  std::chrono::milliseconds(5));
         packetizer->addToChain(pacingHandler);
 
         videoTrack->setMediaHandler(packetizer);
@@ -341,6 +364,20 @@ void RtcSession::addRemoteCandidate(const std::string& candidate, const std::str
     }
 }
 
+bool RtcSession::isCongested() const {
+    std::shared_ptr<rtc::Track> track;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        track = m_videoTrack;
+    }
+    if (!track) return false;
+    try {
+        return track->bufferedAmount() > kBackpressureBytes;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k) {
     if (!data || size == 0 || !m_videoOpen.load(std::memory_order_relaxed)) return false;
     if (m_closing.load()) return false;
@@ -355,6 +392,15 @@ bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k
         srReporter = m_srReporter;
     }
     if (!track || !rtpConfig || !track->isOpen()) return false;
+
+    // Backpressure: drop non-keyframes when the send buffer is backed up so
+    // queued latency never snowballs. Keyframes may be large; let them through.
+    try {
+        if (track->bufferedAmount() > kBackpressureBytes && !looksLikeKeyframe(data, size)) {
+            return false;
+        }
+    } catch (...) {
+    }
 
     try {
         rtpConfig->timestamp = ts90k;

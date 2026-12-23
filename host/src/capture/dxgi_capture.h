@@ -60,6 +60,7 @@ public:
     DXGI_MODE_ROTATION rotation() const { return m_rotation; }
     int sourceWidth() const { return m_sourceWidth; }
     int sourceHeight() const { return m_sourceHeight; }
+    double lastCaptureMs() const { return m_lastCaptureMs; }
 
 private:
     bool createDeviceAndDuplication(std::string* error);
@@ -70,6 +71,8 @@ private:
     void releaseAll();
     void updateOutputInfo();
     void compositeCursor(std::vector<uint8_t>& buffer, int width, int height);
+    bool captureInitialSnapshot();
+    bool captureSnapshotViaGdi();
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
@@ -88,6 +91,10 @@ private:
     int m_sourceWidth = 0;
     int m_sourceHeight = 0;
     uint64_t m_frameCount = 0;
+    bool m_hasInitialFrame = false;
+    bool m_initialCursorApplied = false;
+    bool m_capturingInitial = false;
+    double m_lastCaptureMs = 0.0;
 
     std::vector<uint8_t> m_pointerShape;
     DXGI_OUTDUPL_POINTER_SHAPE_INFO m_pointerInfo{};

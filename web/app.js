@@ -119,6 +119,10 @@ const state = {
   packetsReceived: 0,
   framesDecoded: 0,
   framesDropped: 0,
+  jitterMs: 0,
+  freezeCount: 0,
+  decoderImpl: '',
+  zeroWidthSince: 0,
   lastClip: '',
 
   pingTimer: null,
@@ -462,6 +466,10 @@ function connectToHost(host) {
   state.packetsReceived = 0;
   state.framesDecoded = 0;
   state.framesDropped = 0;
+  state.jitterMs = 0;
+  state.freezeCount = 0;
+  state.decoderImpl = '';
+  state.zeroWidthSince = 0;
   state.pendingCandidates = [];
 
   els.overlay.classList.add('hidden');
@@ -566,6 +574,10 @@ function endSession(reason, notifyServer = true) {
   state.packetsReceived = 0;
   state.framesDecoded = 0;
   state.framesDropped = 0;
+  state.jitterMs = 0;
+  state.freezeCount = 0;
+  state.decoderImpl = '';
+  state.zeroWidthSince = 0;
   state.monitor = null;
   state.monitors = [];
 
@@ -635,6 +647,15 @@ async function handleOffer(msg) {
 
   pc.ontrack = (ev) => {
     if (state.pc !== pc) return;
+    if (ev.receiver) {
+      try {
+        if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0;
+        if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 0;
+      } catch (err) {}
+    }
+    els.remoteVideo.disablePictureInPicture = true;
+    els.remoteVideo.muted = true;
+    els.remoteVideo.playsInline = true;
     const stream =
       ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
     els.remoteVideo.srcObject = stream;
@@ -645,7 +666,7 @@ async function handleOffer(msg) {
       if (state.pc === pc && !els.remoteVideo.videoWidth) {
         sendControl({ t: 'kf' });
       }
-    }, 600);
+    }, 350);
   };
 
   pc.ondatachannel = (ev) => {
@@ -1016,9 +1037,13 @@ function updateHud() {
     state.rtt == null ? '—' : `${Math.round(state.rtt)} ms`;
   if (state.statsPrev) {
     const decFps = Math.max(0, Math.round(state.statFps || 0));
-    els.hudFps.textContent = state.fps
+    let fpsText = state.fps
       ? `${decFps} / ${Math.round(state.fps)} fps`
       : `${decFps} fps`;
+    if (state.framesDropped > 0) {
+      fpsText = `${fpsText} · drop ${state.framesDropped}`;
+    }
+    els.hudFps.textContent = fpsText;
   } else {
     const fps = state.fps || state.statFps;
     els.hudFps.textContent = fps ? `${Math.round(fps)} fps` : '—';
@@ -1032,7 +1057,13 @@ function updateHud() {
   }
   els.hudKbps.textContent = rateText || '—';
   const enc = state.encoder || state.codecName;
-  els.hudEncoder.textContent = enc || '—';
+  els.hudEncoder.textContent = enc || state.decoderImpl || '—';
+  els.hudEncoder.title = state.decoderImpl
+    ? `Decoder: ${state.decoderImpl}`
+    : '';
+  els.hudRtt.title = state.jitterMs
+    ? `Jitter: ${Math.round(state.jitterMs)} ms`
+    : '';
   const modeLabel = state.touchMode === 'trackpad' ? 'Trackpad' : 'Direct';
   els.hudMode.textContent = modeLabel;
   els.btnMode.textContent = `Mode: ${modeLabel}`;
@@ -1087,6 +1118,15 @@ async function collectStats() {
     if (typeof inbound.framesDropped === 'number') {
       state.framesDropped = inbound.framesDropped;
     }
+    if (typeof inbound.jitter === 'number') {
+      state.jitterMs = Math.max(0, inbound.jitter * 1000);
+    }
+    if (typeof inbound.freezeCount === 'number') {
+      state.freezeCount = inbound.freezeCount;
+    }
+    if (typeof inbound.decoderImplementation === 'string') {
+      state.decoderImpl = inbound.decoderImplementation;
+    }
 
     let dFramesDecoded = 0;
     let dPackets = 0;
@@ -1136,16 +1176,25 @@ async function collectStats() {
       state.ctrlDC &&
       state.ctrlDC.readyState === 'open'
     ) {
+      const nowMs = Date.now();
+      const zeroWidth = els.remoteVideo.videoWidth === 0;
+      if (zeroWidth) {
+        if (!state.zeroWidthSince) state.zeroWidthSince = nowMs;
+      } else {
+        state.zeroWidthSince = 0;
+      }
       if (dFramesDecoded > 0) {
         state.stallTicks = 0;
-      } else if (
-        (dPackets > 0 || els.remoteVideo.videoWidth === 0) &&
-        dFramesDecoded === 0
-      ) {
+      } else if (dPackets > 0) {
         state.stallTicks += 1;
       }
-      if (state.stallTicks >= 2) {
-        const nowMs = Date.now();
+      const zeroWidthStalled =
+        zeroWidth && nowMs - state.zeroWidthSince >= 2000;
+      const noFramesStalled = dPackets > 0 && dFramesDecoded === 0 && state.stallTicks >= 2;
+      if (zeroWidthStalled || noFramesStalled) {
+        if (els.remoteVideo.paused && els.remoteVideo.srcObject) {
+          els.remoteVideo.play().catch(() => {});
+        }
         if (
           !state.lastKfRequestAt ||
           nowMs - state.lastKfRequestAt >= 2000

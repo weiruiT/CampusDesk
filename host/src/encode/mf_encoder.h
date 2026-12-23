@@ -56,6 +56,9 @@ public:
     int bitrateKbps() const { return m_bitrateKbps; }
     bool hasSequenceParams() const { return !m_sps.empty() && !m_pps.empty(); }
 
+    double lastConvertMs() const { return m_lastConvertMs; }
+    double lastEncodeMs() const { return m_lastEncodeMs; }
+
 private:
     struct Candidate {
         Microsoft::WRL::ComPtr<IMFActivate> activate;
@@ -106,6 +109,8 @@ private:
 
     uint64_t m_frameIndex = 0;
     std::atomic<bool> m_keyframeRequested{false};
+    double m_lastConvertMs = 0.0;
+    double m_lastEncodeMs = 0.0;
 
     std::vector<uint8_t> m_sps; // Annex-B, with 4-byte start code
     std::vector<uint8_t> m_pps; // Annex-B, with 4-byte start code

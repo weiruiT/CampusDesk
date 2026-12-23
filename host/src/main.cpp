@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <objbase.h>
+#include <timeapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,7 @@ struct Options {
     std::string hostId;
     std::string hostName;
     int fps = 60;
-    int bitrate = 6000;
+    int bitrate = 5000;
     int monitor = 0;
     std::vector<std::string> stun;
     bool selfTest = false;
@@ -156,7 +157,7 @@ void printUsage(const char* exe) {
         "  --host-id <id>     Host ID (default sanitized computer name)\n"
         "  --name <name>      Display name (default computer name)\n"
         "  --fps <n>          Target frame rate (default 60)\n"
-        "  --bitrate <kbps>   Target bitrate in kbps (default 6000)\n"
+        "  --bitrate <kbps>   Target bitrate in kbps (default 5000)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
@@ -451,6 +452,8 @@ int runSelfTest(const Options& opt) {
     int cachedStride = 0;
     uint64_t capturedFrames = 0;
     uint64_t encodedFrames = 0;
+    uint64_t encodeTimeCount = 0;
+    double encodeTimeSumMs = 0.0;
     uint64_t keyframeCount = 0;
     uint64_t totalBytes = 0;
     bool annexBValid = true;
@@ -587,11 +590,15 @@ int runSelfTest(const Options& opt) {
 
         EncodedFrame out;
         std::string encErr;
+        const auto encodeStart = Clock::now();
         if (!encoder.encode(cached.data(), cachedW, cachedH, cachedStride, force, out, &encErr)) {
             std::printf("[self-test] FAIL: encode error: %s\n", encErr.c_str());
             fatalError = true;
             break;
         }
+        encodeTimeSumMs +=
+            std::chrono::duration<double, std::milli>(Clock::now() - encodeStart).count();
+        ++encodeTimeCount;
         lastEncode = Clock::now();
         haveLastEncode = true;
         if (out.data.empty()) {
@@ -673,12 +680,14 @@ int runSelfTest(const Options& opt) {
                             ? static_cast<double>(totalBytes) * 8.0 / 1000.0 /
                                   (static_cast<double>(elapsedMs) / 1000.0)
                             : 0.0;
+    const double avgEncodeMs =
+        encodeTimeCount > 0 ? encodeTimeSumMs / static_cast<double>(encodeTimeCount) : 0.0;
     std::printf(
-        "[self-test] frames: captured=%llu encoded=%llu keyframes=%llu bytes=%llu avg=%.0f kbps in %d ms\n",
+        "[self-test] frames: captured=%llu encoded=%llu keyframes=%llu bytes=%llu avg=%.0f kbps avg_encode=%.2f ms in %d ms\n",
         static_cast<unsigned long long>(capturedFrames),
         static_cast<unsigned long long>(encodedFrames),
         static_cast<unsigned long long>(keyframeCount),
-        static_cast<unsigned long long>(totalBytes), kbps, elapsedMs);
+        static_cast<unsigned long long>(totalBytes), kbps, avgEncodeMs, elapsedMs);
     std::printf("[self-test] Annex-B start codes: %s\n", annexBValid ? "OK" : "FAIL");
     std::printf("[self-test] keyframe NAL types: %s\n",
                 firstKeyframeTypes.empty() ? "[]" : formatNalTypes(firstKeyframeTypes).c_str());
@@ -748,7 +757,20 @@ struct WsEvent {
 
 } // namespace
 
+// Raises the Windows timer resolution to 1ms for the lifetime of the process so
+// libdatachannel's ThreadPool and the frame pacing loop wake on time.
+struct TimerResolutionGuard {
+    bool active = false;
+    TimerResolutionGuard() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+    ~TimerResolutionGuard() {
+        if (active) timeEndPeriod(1);
+    }
+    TimerResolutionGuard(const TimerResolutionGuard&) = delete;
+    TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
+};
+
 int main(int argc, char** argv) {
+    TimerResolutionGuard timerGuard;
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -872,7 +894,7 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(resyncMutex);
                 resyncPending = true;
-                resyncAt = Clock::now() + std::chrono::milliseconds(500);
+                resyncAt = Clock::now() + std::chrono::milliseconds(300);
             }
             logLine("client %s video track open", clientId.c_str());
         };
@@ -1198,11 +1220,16 @@ int main(int argc, char** argv) {
     int cachedStride = 0;
     bool haveCachedFrame = false;
 
+    uint64_t encodeTimingCount = 0;
+    double encodeTimingSumMs = 0.0;
+
     Clock::time_point lastEncodeErrorLog{};
+    Clock::time_point lastKeyframePendingLog{};
     auto encodeAndSend = [&](const uint8_t* data, int w, int h, int stride, int64_t qpc,
                              bool force) -> bool {
         EncodedFrame out;
         std::string encErr;
+        const auto encodeStart = Clock::now();
         if (!encoder.encode(data, w, h, stride, force, out, &encErr)) {
             const auto now = Clock::now();
             if (now - lastEncodeErrorLog > std::chrono::seconds(1)) {
@@ -1211,10 +1238,12 @@ int main(int argc, char** argv) {
             }
             return false;
         }
+        const auto encodeEnd = Clock::now();
         if (out.data.empty()) return false;
 
         const uint32_t ts = computeTs90k(qpc);
         int sentTo = 0;
+        const auto sendStart = Clock::now();
         for (auto& kv : sessions) {
             RtcSession& s = *kv.second;
             if (!s.isClosed() && s.isVideoOpen()) {
@@ -1223,6 +1252,12 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const auto sendEnd = Clock::now();
+
+        const double encodeMs = std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count();
+        const double sendMs = std::chrono::duration<double, std::milli>(sendEnd - sendStart).count();
+        encodeTimingCount += 1;
+        encodeTimingSumMs += encodeMs;
 
         ++statWindowFrames;
         statWindowBytes += out.data.size();
@@ -1233,6 +1268,15 @@ int main(int argc, char** argv) {
             statFps.store(static_cast<int>(std::llround(static_cast<double>(statWindowFrames) / denom)));
             statKbps.store(static_cast<int>(std::llround(
                 static_cast<double>(statWindowBytes) * 8.0 / 1000.0 / denom)));
+            if (opt.verbose) {
+                const double avgEncodeMs =
+                    encodeTimingCount > 0 ? encodeTimingSumMs / static_cast<double>(encodeTimingCount) : 0.0;
+                logLine("frame: encode=%.2fms avg_encode=%.2fms send=%.2fms size=%zu keyframe=%d sentTo=%d fps=%d kbps=%d",
+                        encodeMs, avgEncodeMs, sendMs, out.data.size(), out.keyframe ? 1 : 0,
+                        sentTo, statFps.load(), statKbps.load());
+            }
+            encodeTimingCount = 0;
+            encodeTimingSumMs = 0.0;
             statWindowStart = statNow;
             statWindowFrames = 0;
             statWindowBytes = 0;
@@ -1390,7 +1434,13 @@ int main(int argc, char** argv) {
 
         FrameView view{};
         std::string captureError;
-        const CaptureResult res = capture.acquireFrame(waitMs, view, &captureError);
+        CaptureResult res = capture.acquireFrame(waitMs, view, &captureError);
+
+        // First frame after a (re)connect / keyframe request: retry with a
+        // short wait so the initial snapshot is picked up promptly.
+        if (res == CaptureResult::Timeout && keyframeNeeded.load() && !haveCachedFrame) {
+            res = capture.acquireFrame(16, view, &captureError);
+        }
 
         if (res == CaptureResult::Timeout) {
             // On an idle desktop, still emit requested keyframes from the cached frame.
@@ -1405,6 +1455,12 @@ int main(int argc, char** argv) {
                 } else {
                     nextFrameDeadline = Clock::now() + frameInterval;
                     haveDeadline = true;
+                }
+            } else if (keyframeNeeded.load()) {
+                const auto tNow = Clock::now();
+                if (tNow - lastKeyframePendingLog >= std::chrono::seconds(1)) {
+                    lastKeyframePendingLog = tNow;
+                    logLine("keyframe pending: no captured frame yet, retrying");
                 }
             }
             continue;

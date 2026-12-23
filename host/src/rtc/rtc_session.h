@@ -62,6 +62,8 @@ public:
     bool isControlOpen() const { return m_controlOpen.load(std::memory_order_relaxed); }
     bool isClosed() const { return m_closed.load(std::memory_order_relaxed); }
 
+    // True when the outgoing video buffer is backed up beyond the threshold.
+    bool isCongested() const;
     // Sends an Annex-B access unit on the video track.
     bool sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k);
     // Sends {"t":"clip","text":...} on the control channel.
@@ -72,6 +74,8 @@ public:
     void close();
 
 private:
+    static constexpr size_t kBackpressureBytes = 512 * 1024;
+
     void handleMessage(const std::string& text);
     bool sendControlJson(const std::string& payload);
     void sendMetaIfReady();
