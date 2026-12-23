@@ -25,12 +25,18 @@ struct RtcSessionStats {
     uint64_t kfCmd = 0;
     uint64_t inputRecv = 0;
     uint64_t backpressureDrops = 0;
+    uint64_t nackRecv = 0;
+    uint64_t rtpSent = 0;
+    uint64_t maxRtpBytes = 0;
 };
 
 // Owns one client's libdatachannel PeerConnection, sendonly H.264 video track,
 // and the "mouse-move" / "control" DataChannels.
 class RtcSession {
 public:
+    // 1150 + 12 RTP + 10 SRTP tag + 8 UDP + 40 IPv6 = 1220 bytes <= 1280 MTU.
+    static constexpr uint16_t kMaxH264FragmentSize = 1150;
+
     struct Callbacks {
         std::function<void(const std::string& sdp)> onLocalOffer;
         std::function<void(const std::string& candidate, const std::string& mid)> onLocalCandidate;
@@ -123,4 +129,7 @@ private:
     std::atomic<uint64_t> m_statKfCmd{0};
     std::atomic<uint64_t> m_statInputRecv{0};
     std::atomic<uint64_t> m_statBackpressureDrops{0};
+    std::atomic<uint64_t> m_statNackRecv{0};
+    std::atomic<uint64_t> m_statRtpSent{0};
+    std::atomic<uint64_t> m_statMaxRtpBytes{0};
 };

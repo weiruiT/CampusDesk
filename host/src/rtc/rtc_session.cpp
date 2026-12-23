@@ -113,6 +113,49 @@ const char* gatheringStateName(rtc::PeerConnection::GatheringState state) {
     return "Unknown";
 }
 
+// Tracks outgoing RTP packet sizes and incoming RTCP NACKs for diagnostics.
+class DiagPacketMonitor : public rtc::MediaHandler {
+public:
+    DiagPacketMonitor(std::atomic<uint64_t>& rtpSent, std::atomic<uint64_t>& maxRtpBytes,
+                      std::atomic<uint64_t>& nackRecv)
+        : m_rtpSent(rtpSent), m_maxRtpBytes(maxRtpBytes), m_nackRecv(nackRecv) {}
+
+    void outgoing(rtc::message_vector& messages, const rtc::message_callback&) override {
+        for (const auto& message : messages) {
+            if (!message || message->type == rtc::Message::Control) continue;
+            m_rtpSent.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t sz = static_cast<uint64_t>(message->size());
+            uint64_t cur = m_maxRtpBytes.load(std::memory_order_relaxed);
+            while (sz > cur &&
+                   !m_maxRtpBytes.compare_exchange_weak(cur, sz, std::memory_order_relaxed)) {
+            }
+        }
+    }
+
+    void incoming(rtc::message_vector& messages, const rtc::message_callback&) override {
+        for (const auto& message : messages) {
+            if (!message || message->type != rtc::Message::Control) continue;
+            const size_t total = message->size();
+            size_t offset = 0;
+            while (offset + sizeof(rtc::RtcpHeader) <= total) {
+                rtc::RtcpHeader header;
+                std::memcpy(&header, message->data() + offset, sizeof(header));
+                const size_t len = header.lengthInBytes();
+                if (header.payloadType() == 205 && header.reportCount() == 1) {
+                    m_nackRecv.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (len == 0 || offset + len > total) break;
+                offset += len;
+            }
+        }
+    }
+
+private:
+    std::atomic<uint64_t>& m_rtpSent;
+    std::atomic<uint64_t>& m_maxRtpBytes;
+    std::atomic<uint64_t>& m_nackRecv;
+};
+
 } // namespace
 
 RtcSession::RtcSession(std::string clientId, std::vector<std::string> iceServers,
@@ -158,6 +201,9 @@ RtcSessionStats RtcSession::takeStats() {
     stats.kfCmd = m_statKfCmd.exchange(0, std::memory_order_relaxed);
     stats.inputRecv = m_statInputRecv.exchange(0, std::memory_order_relaxed);
     stats.backpressureDrops = m_statBackpressureDrops.exchange(0, std::memory_order_relaxed);
+    stats.nackRecv = m_statNackRecv.exchange(0, std::memory_order_relaxed);
+    stats.rtpSent = m_statRtpSent.exchange(0, std::memory_order_relaxed);
+    stats.maxRtpBytes = m_statMaxRtpBytes.exchange(0, std::memory_order_relaxed);
     return stats;
 }
 
@@ -166,6 +212,8 @@ bool RtcSession::start() {
 
     try {
         rtc::Configuration config;
+        // Keep DTLS/SCTP packets strictly below the 1280-byte Tailscale/IPv6 MTU.
+        config.mtu = 1200;
         // We add the video track and both DataChannels first, then send a single offer.
         config.disableAutoNegotiation = true;
         for (const auto& url : m_iceServers) {
@@ -175,8 +223,26 @@ bool RtcSession::start() {
         }
 
         auto pc = std::make_shared<rtc::PeerConnection>(config);
+        std::weak_ptr<rtc::PeerConnection> weakPc = pc;
 
-        pc->onStateChange([this](rtc::PeerConnection::State state) {
+        auto logSelectedPair = [this, weakPc]() {
+            if (m_closing.load()) return;
+            auto locked = weakPc.lock();
+            if (!locked) return;
+            try {
+                rtc::Candidate local;
+                rtc::Candidate remote;
+                if (locked->getSelectedCandidatePair(&local, &remote)) {
+                    emitDiag("SelectedPair local=" + local.candidate() +
+                             " remote=" + remote.candidate() + " client=" + m_clientId);
+                } else {
+                    emitDiag("SelectedPair none client=" + m_clientId);
+                }
+            } catch (...) {
+            }
+        };
+
+        pc->onStateChange([this, logSelectedPair](rtc::PeerConnection::State state) {
             const bool terminal = state == rtc::PeerConnection::State::Closed ||
                                   state == rtc::PeerConnection::State::Failed;
             if (m_verbose || terminal) {
@@ -186,6 +252,7 @@ bool RtcSession::start() {
             }
             emitDiag("PeerConnection state=" + std::string(stateName(state)) + " client=" +
                      m_clientId);
+            if (state == rtc::PeerConnection::State::Connected) logSelectedPair();
             if (m_closing.load()) return;
             if (terminal) {
                 m_videoOpen.store(false);
@@ -205,13 +272,17 @@ bool RtcSession::start() {
             }
         });
 
-        pc->onIceStateChange([this](rtc::PeerConnection::IceState state) {
+        pc->onIceStateChange([this, logSelectedPair](rtc::PeerConnection::IceState state) {
             if (m_verbose || state == rtc::PeerConnection::IceState::Failed) {
                 std::fprintf(stdout, "[rtc %s] IceState=%s\n", m_clientId.c_str(),
                              iceStateName(state));
                 std::fflush(stdout);
             }
             emitDiag("IceState=" + std::string(iceStateName(state)) + " client=" + m_clientId);
+            if (state == rtc::PeerConnection::IceState::Connected ||
+                state == rtc::PeerConnection::IceState::Completed) {
+                logSelectedPair();
+            }
         });
 
         pc->onLocalDescription([this](rtc::Description desc) {
@@ -252,7 +323,7 @@ bool RtcSession::start() {
 
         auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, 96, 90000);
         auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(
-            rtc::NalUnit::Separator::StartSequence, rtpConfig);
+            rtc::NalUnit::Separator::StartSequence, rtpConfig, kMaxH264FragmentSize);
         auto srReporter = std::make_shared<rtc::RtcpSrReporter>(rtpConfig);
         packetizer->addToChain(srReporter);
         auto nackResponder = std::make_shared<rtc::RtcpNackResponder>(2048);
@@ -271,11 +342,13 @@ bool RtcSession::start() {
             }
         });
         packetizer->addToChain(pliHandler);
-        // 24 Mbps with a 1ms tick: each tick releases at most 3KB (~2-3 UDP
-        // packets), so a 60KB keyframe spreads smoothly over ~20ms with no
-        // Wi-Fi microbursts, while the sustained ceiling is 6x the 4 Mbps video
-        // bitrate so the encoder is never starved.
-        auto pacingHandler = std::make_shared<rtc::PacingHandler>(24'000'000.0,
+        auto diagMonitor = std::make_shared<DiagPacketMonitor>(
+            m_statRtpSent, m_statMaxRtpBytes, m_statNackRecv);
+        packetizer->addToChain(diagMonitor);
+        // 16 Mbps with a 1ms tick: each tick releases at most 2KB (1-2 UDP
+        // packets), so a keyframe spreads out with no Wi-Fi microbursts while
+        // the sustained ceiling stays 4x the 4 Mbps video bitrate.
+        auto pacingHandler = std::make_shared<rtc::PacingHandler>(16'000'000.0,
                                                                   std::chrono::milliseconds(1));
         packetizer->addToChain(pacingHandler);
 

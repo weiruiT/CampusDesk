@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -142,6 +143,9 @@ struct DiagWindow {
     double encMsSum = 0.0;
     double encMsMax = 0.0;
     double maxLoopGapMs = 0.0;
+    uint64_t nackRecv = 0;
+    uint64_t rtpSent = 0;
+    uint64_t maxRtpBytes = 0;
 };
 
 std::string wideToUtf8(const std::wstring& w) {
@@ -512,9 +516,6 @@ int runSelfTest(const Options& opt) {
                 keymapOk ? "" : " (with failures)");
 
     auto start = Clock::now();
-    auto lastNudge = start;
-    bool nudged = false;
-    bool restorePending = false;
     std::vector<uint8_t> cached;
     int cachedW = 0;
     int cachedH = 0;
@@ -567,6 +568,23 @@ int runSelfTest(const Options& opt) {
     auto lastEncode = start;
     bool haveLastEncode = false;
     const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
+    const uint16_t kSelfTestMaxH264FragmentSize = 1150;
+    auto rtpCfg = std::make_shared<rtc::RtpPacketizationConfig>(0x12345678u, "self-test",
+                                                               static_cast<uint8_t>(96), 90000u);
+    auto rtpPacketizer = std::make_shared<rtc::H264RtpPacketizer>(
+        rtc::NalUnit::Separator::StartSequence, rtpCfg, kSelfTestMaxH264FragmentSize);
+    size_t maxRtpBytes = 0;
+    auto packetizeAndTrack = [&](const std::vector<uint8_t>& annexB) {
+        if (annexB.empty()) return;
+        rtc::message_vector msgs;
+        rtc::binary payload(reinterpret_cast<const std::byte*>(annexB.data()),
+                            reinterpret_cast<const std::byte*>(annexB.data()) + annexB.size());
+        msgs.push_back(rtc::make_message(std::move(payload)));
+        rtpPacketizer->outgoing(msgs, [](rtc::message_ptr) {});
+        for (const auto& m : msgs) {
+            if (m && m->size() > maxRtpBytes) maxRtpBytes = m->size();
+        }
+    };
 
     while (Clock::now() - start < std::chrono::milliseconds(1500)) {
         const auto now = Clock::now();
@@ -610,10 +628,6 @@ int runSelfTest(const Options& opt) {
                         : 0.0;
                 haveFrameStats = true;
             }
-            if (restorePending) {
-                input.moveRelative(-3, -3);
-                restorePending = false;
-            }
             cachedW = view.width;
             cachedH = view.height;
             cachedStride = cachedW * 4;
@@ -624,14 +638,6 @@ int runSelfTest(const Options& opt) {
                             static_cast<size_t>(cachedStride));
             }
         } else {
-            // Timeout: on an idle desktop nudge the cursor once to force a real frame.
-            if (capturedFrames == 0 && !nudged && elapsedMs >= 120) {
-                input.moveRelative(3, 3);
-                nudged = true;
-                restorePending = true;
-                std::printf("[self-test] desktop idle, nudging cursor to obtain a real DXGI frame\n");
-                continue;
-            }
             if (cached.empty()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
@@ -697,6 +703,7 @@ int runSelfTest(const Options& opt) {
 
         if (out.keyframe) {
             ++keyframeCount;
+            packetizeAndTrack(out.data);
             if (spsProfileIdc < 0) {
                 const int idc = findSpsProfileIdc(out.data);
                 if (idc >= 0) spsProfileIdc = idc;
@@ -737,10 +744,6 @@ int runSelfTest(const Options& opt) {
             }
             if (!ok) allNonKeyframesValid = false;
         }
-    }
-
-    if (restorePending) {
-        input.moveRelative(-3, -3);
     }
 
     const int elapsedMs =
@@ -787,12 +790,26 @@ int runSelfTest(const Options& opt) {
                     forcedKeyframeValid ? "OK" : "FAIL");
     }
 
+    {
+        std::vector<uint8_t> syntheticIdr(130000, 0xAB);
+        syntheticIdr[0] = 0x00;
+        syntheticIdr[1] = 0x00;
+        syntheticIdr[2] = 0x00;
+        syntheticIdr[3] = 0x01;
+        syntheticIdr[4] = 0x65;
+        packetizeAndTrack(syntheticIdr);
+    }
+    const size_t maxIpv6SrtpBytes = maxRtpBytes + 10 + 8 + 40;
+    const bool mtuOk = (maxRtpBytes > 0 && maxIpv6SrtpBytes <= 1280);
+    std::printf("[self-test] RTP MTU guard (IPv6+SRTP <= 1280): %s (max_rtp=%zu max_ipv6_srtp=%zu)\n",
+                mtuOk ? "OK" : "FAIL", maxRtpBytes, maxIpv6SrtpBytes);
+
     const bool profileValid = (spsProfileIdc == 0x42);
     const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
-                      profileValid && pixelsValid;
+                      profileValid && pixelsValid && mtuOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -1323,13 +1340,17 @@ int main(int argc, char** argv) {
     // 1-Hz diagnostic flight recorder window (main-thread owned).
     DiagWindow diagWin;
     auto drainSessionStats = [&](uint64_t& pli, uint64_t& kfCmd, uint64_t& inputRecv,
-                                 uint64_t& drops) {
+                                 uint64_t& drops, uint64_t& nackRecv, uint64_t& rtpSent,
+                                 uint64_t& maxRtpBytes) {
         for (auto& kv : sessions) {
             const RtcSessionStats s = kv.second->takeStats();
             pli += s.pli;
             kfCmd += s.kfCmd;
             inputRecv += s.inputRecv;
             drops += s.backpressureDrops;
+            nackRecv += s.nackRecv;
+            rtpSent += s.rtpSent;
+            if (s.maxRtpBytes > maxRtpBytes) maxRtpBytes = s.maxRtpBytes;
         }
     };
     auto emitDiagSummary = [&]() {
@@ -1337,7 +1358,10 @@ int main(int argc, char** argv) {
         uint64_t kfCmd = 0;
         uint64_t inputRecv = 0;
         uint64_t drops = 0;
-        drainSessionStats(pli, kfCmd, inputRecv, drops);
+        uint64_t nackRecv = 0;
+        uint64_t rtpSent = 0;
+        uint64_t maxRtpBytes = 0;
+        drainSessionStats(pli, kfCmd, inputRecv, drops, nackRecv, rtpSent, maxRtpBytes);
         const double avgCapMs =
             diagWin.capMsCount > 0 ? diagWin.capMsSum / static_cast<double>(diagWin.capMsCount) : 0.0;
         const double avgConvMs =
@@ -1350,7 +1374,8 @@ int main(int argc, char** argv) {
             "sentFrames=%llu sentKf=%llu sentBytes=%llu maxFrameBytes=%llu "
             "avgCapMs=%.2f maxCapMs=%.2f avgConvMs=%.2f maxConvMs=%.2f "
             "avgEncMs=%.2f maxEncMs=%.2f maxLoopGapMs=%.1f "
-            "pliRecv=%llu kfCmdRecv=%llu inputRecv=%llu backpressureDrops=%llu",
+            "pliRecv=%llu kfCmdRecv=%llu inputRecv=%llu backpressureDrops=%llu "
+            "nackRecv=%llu rtpSent=%llu maxRtpBytes=%llu",
             static_cast<unsigned long long>(diagWin.capOk),
             static_cast<unsigned long long>(diagWin.capTimeout),
             static_cast<unsigned long long>(diagWin.capAccessLost),
@@ -1365,7 +1390,9 @@ int main(int argc, char** argv) {
             avgConvMs, diagWin.convMsMax, avgEncMs, diagWin.encMsMax, diagWin.maxLoopGapMs,
             static_cast<unsigned long long>(pli), static_cast<unsigned long long>(kfCmd),
             static_cast<unsigned long long>(inputRecv),
-            static_cast<unsigned long long>(drops));
+            static_cast<unsigned long long>(drops), static_cast<unsigned long long>(nackRecv),
+            static_cast<unsigned long long>(rtpSent),
+            static_cast<unsigned long long>(maxRtpBytes));
         diagWin = DiagWindow{};
     };
 
@@ -1655,6 +1682,7 @@ int main(int argc, char** argv) {
             checkResync();
             if (keyframeNeeded.load() && haveCachedFrame && !cachedFrame.empty()) {
                 if (consumeKeyframe()) {
+                    const auto frameSlotStart = Clock::now();
                     LARGE_INTEGER qpcNow{};
                     QueryPerformanceCounter(&qpcNow);
                     if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride,
@@ -1662,7 +1690,10 @@ int main(int argc, char** argv) {
                         keyframeNeeded.store(true);
                         lastKeyframeSentAt = Clock::time_point{};
                     } else {
-                        nextFrameDeadline = Clock::now() + frameInterval;
+                        const auto afterEncode = Clock::now();
+                        const auto scheduledNext = frameSlotStart + frameInterval;
+                        nextFrameDeadline =
+                            (scheduledNext > afterEncode) ? scheduledNext : afterEncode;
                         haveDeadline = true;
                     }
                 }
@@ -1698,11 +1729,11 @@ int main(int argc, char** argv) {
         }
 
         // Cap frame rate: if a new frame arrived early, hold it until its slot.
-        auto frameNow = Clock::now();
+        const auto frameNow = Clock::now();
         if (haveDeadline && frameNow < nextFrameDeadline) {
             std::this_thread::sleep_until(nextFrameDeadline);
-            frameNow = Clock::now();
         }
+        const auto frameSlotStart = Clock::now();
 
         input.setMonitorRect(capture.monitorRect());
 
@@ -1753,7 +1784,9 @@ int main(int argc, char** argv) {
             lastKeyframeSentAt = Clock::time_point{};
         }
 
-        nextFrameDeadline = Clock::now() + frameInterval;
+        const auto afterEncode = Clock::now();
+        const auto scheduledNext = frameSlotStart + frameInterval;
+        nextFrameDeadline = (scheduledNext > afterEncode) ? scheduledNext : afterEncode;
         haveDeadline = true;
     }
 

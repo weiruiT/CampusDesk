@@ -992,16 +992,16 @@ function classifyRoute() {
   const lt = info.local.candidateType || '';
   const rt = info.remote.candidateType || '';
   if (lt === 'relay' || rt === 'relay') return 'Relay (TURN)';
-  if (
-    lt === 'srflx' ||
-    lt === 'prflx' ||
-    rt === 'srflx' ||
-    rt === 'prflx'
-  ) {
-    return 'STUN (P2P)';
-  }
-  if (lt === 'host' && rt === 'host') return 'Direct LAN Host';
+  if (lt === 'srflx' || rt === 'srflx') return 'STUN (P2P)';
+  if (lt === 'host' && rt === 'host') return 'Direct LAN (P2P)';
+  if (lt === 'prflx' || rt === 'prflx') return 'Direct P2P';
   return `${lt || '?'} → ${rt || '?'}`;
+}
+
+function formatCandidate(c) {
+  if (!c) return null;
+  const base = `${c.candidateType || '?'} ${c.address || c.ip || '?'}:${c.port || '?'}`;
+  return c.protocol ? `${base} (${c.protocol})` : base;
 }
 
 function activeMonitorIndex() {
@@ -1379,6 +1379,8 @@ async function collectStats() {
       conn: pc.connectionState,
       ice: pc.iceConnectionState,
       route: classifyRoute(),
+      localCand: state.pairInfo ? formatCandidate(state.pairInfo.local) : null,
+      remoteCand: state.pairInfo ? formatCandidate(state.pairInfo.remote) : null,
       rttMs: state.rtt,
       w: video.videoWidth,
       h: video.videoHeight,
