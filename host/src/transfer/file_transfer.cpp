@@ -415,6 +415,14 @@ void FileTransferManager::abortUploadLocked() {
     m_uploadReceived = 0;
 }
 
+void FileTransferManager::resetClipImageLocked() {
+    m_clipImg.active = false;
+    m_clipImg.id.clear();
+    m_clipImg.expectedSize = 0;
+    m_clipImg.buffer.clear();
+    m_clipImg.buffer.shrink_to_fit();
+}
+
 void FileTransferManager::stopDownloadLocked() {
     m_downloadCancel.store(true, std::memory_order_relaxed);
     if (m_downloadThread.joinable()) m_downloadThread.join();
@@ -505,6 +513,10 @@ void FileTransferManager::handleTextMessage(const std::string& text) {
         handleCancelMessage(stringField(j, "id"));
     } else if (t == "f_open_dir") {
         handleOpenDirMessage();
+    } else if (t == "clip_img_start") {
+        handleClipImgStartMessage(stringField(j, "id"), u64Field(j, "size", 0));
+    } else if (t == "clip_img_end") {
+        handleClipImgEndMessage(stringField(j, "id"));
     }
 }
 
@@ -515,34 +527,57 @@ void FileTransferManager::handleBinaryMessage(const uint8_t* data, size_t size) 
     std::string errId;
     const char* errCode = nullptr;
     std::string errMsg;
+    std::string clipSent;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_shutdown.load(std::memory_order_relaxed) || !m_uploadActive) return;
+        if (m_shutdown.load(std::memory_order_relaxed)) return;
 
-        if (static_cast<uint64_t>(size) > m_uploadExpected - m_uploadReceived) {
-            errId = m_uploadId;
-            errCode = "size_mismatch";
-            errMsg = "Upload exceeded declared file size";
-            abortUploadLocked();
+        if (m_clipImg.active) {
+            if (static_cast<uint64_t>(size) > m_clipImg.expectedSize - m_clipImg.buffer.size()) {
+                const std::string clipId = m_clipImg.id;
+                resetClipImageLocked();
+                try {
+                    json done;
+                    done["t"] = "clip_img_done";
+                    done["id"] = clipId;
+                    done["ok"] = false;
+                    done["message"] = "Image exceeded declared size";
+                    clipSent = dumpJson(done);
+                } catch (...) {
+                }
+            } else {
+                m_clipImg.buffer.insert(m_clipImg.buffer.end(), data, data + size);
+            }
         } else {
-            m_uploadStream.write(reinterpret_cast<const char*>(data),
-                                 static_cast<std::streamsize>(size));
-            if (!m_uploadStream) {
+            if (!m_uploadActive) return;
+
+            if (static_cast<uint64_t>(size) > m_uploadExpected - m_uploadReceived) {
                 errId = m_uploadId;
-                errCode = "io_error";
-                errMsg = "Failed to write upload data";
+                errCode = "size_mismatch";
+                errMsg = "Upload exceeded declared file size";
                 abortUploadLocked();
             } else {
-                m_uploadReceived += static_cast<uint64_t>(size);
+                m_uploadStream.write(reinterpret_cast<const char*>(data),
+                                     static_cast<std::streamsize>(size));
+                if (!m_uploadStream) {
+                    errId = m_uploadId;
+                    errCode = "io_error";
+                    errMsg = "Failed to write upload data";
+                    abortUploadLocked();
+                } else {
+                    m_uploadReceived += static_cast<uint64_t>(size);
+                }
             }
         }
     }
+    if (!clipSent.empty()) sendText(clipSent);
     if (errCode) sendError(errId, errCode, errMsg);
 }
 
 void FileTransferManager::handleChannelClosed() {
     std::lock_guard<std::mutex> lock(m_mutex);
     abortUploadLocked();
+    resetClipImageLocked();
     stopDownloadLocked();
 }
 
@@ -550,6 +585,7 @@ void FileTransferManager::shutdown() {
     m_shutdown.store(true, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(m_mutex);
     abortUploadLocked();
+    resetClipImageLocked();
     stopDownloadLocked();
 }
 
@@ -575,6 +611,9 @@ void FileTransferManager::handlePutStartMessage(const std::string& id,
         if (m_uploadActive) {
             errCode = "busy";
             errMsg = "Another upload is already in progress";
+        } else if (m_clipImg.active) {
+            errCode = "busy";
+            errMsg = "A clipboard image transfer is already in progress";
         } else if (size > m_maxFileBytes) {
             errCode = "too_large";
             errMsg = "File exceeds the maximum allowed size";
@@ -867,8 +906,125 @@ void FileTransferManager::handleCancelMessage(const std::string& id) {
     if (m_uploadActive && m_uploadId == id) {
         abortUploadLocked();
     }
+    if (m_clipImg.active && m_clipImg.id == id) {
+        resetClipImageLocked();
+    }
     if (m_downloadActive.load(std::memory_order_relaxed) && m_downloadId == id) {
         stopDownloadLocked();
+    }
+}
+
+void FileTransferManager::handleClipImgStartMessage(const std::string& id, uint64_t size) {
+    std::string payload;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_shutdown.load(std::memory_order_relaxed)) return;
+
+        if (m_uploadActive || m_clipImg.active) {
+            json err;
+            err["t"] = "clip_img_done";
+            err["id"] = id;
+            err["ok"] = false;
+            err["code"] = "busy";
+            err["message"] = "Another transfer is already in progress";
+            payload = dumpJson(err);
+        } else if (id.empty()) {
+            json err;
+            err["t"] = "clip_img_done";
+            err["id"] = id;
+            err["ok"] = false;
+            err["code"] = "invalid_name";
+            err["message"] = "Image id is required";
+            payload = dumpJson(err);
+        } else if (size == 0 || size > kMaxClipImageBytes) {
+            json err;
+            err["t"] = "clip_img_done";
+            err["id"] = id;
+            err["ok"] = false;
+            err["code"] = "too_large";
+            err["message"] = "Image exceeds the maximum allowed size";
+            payload = dumpJson(err);
+        } else {
+            m_clipImg.buffer.clear();
+            m_clipImg.buffer.reserve(static_cast<size_t>(size));
+            m_clipImg.active = true;
+            m_clipImg.id = id;
+            m_clipImg.expectedSize = size;
+
+            json ack;
+            ack["t"] = "clip_img_ack";
+            ack["id"] = id;
+            ack["chunkSize"] = static_cast<uint64_t>(kChunkSize);
+            payload = dumpJson(ack);
+        }
+    }
+    sendText(payload);
+}
+
+void FileTransferManager::handleClipImgEndMessage(const std::string& id) {
+    std::vector<uint8_t> imgBytes;
+    std::string failurePayload;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_shutdown.load(std::memory_order_relaxed)) return;
+
+        if (!m_clipImg.active || m_clipImg.id != id) {
+            json err;
+            err["t"] = "clip_img_done";
+            err["id"] = id;
+            err["ok"] = false;
+            err["code"] = "invalid_id";
+            err["message"] = "No matching clipboard image transfer is active";
+            failurePayload = dumpJson(err);
+        } else if (m_clipImg.buffer.size() != m_clipImg.expectedSize) {
+            const std::string received = std::to_string(m_clipImg.buffer.size());
+            const std::string expected = std::to_string(m_clipImg.expectedSize);
+            resetClipImageLocked();
+            json err;
+            err["t"] = "clip_img_done";
+            err["id"] = id;
+            err["ok"] = false;
+            err["code"] = "size_mismatch";
+            err["message"] = "Received " + received + " of " + expected + " bytes";
+            failurePayload = dumpJson(err);
+        } else {
+            imgBytes = std::move(m_clipImg.buffer);
+            resetClipImageLocked();
+        }
+    }
+    if (!failurePayload.empty()) {
+        sendText(failurePayload);
+        return;
+    }
+
+    bool ok = false;
+    int w = 0;
+    int h = 0;
+    std::string err;
+    if (m_callbacks.onClipboardImage) {
+        try {
+            ok = m_callbacks.onClipboardImage(imgBytes.data(), imgBytes.size(), &w, &h, &err);
+        } catch (...) {
+            ok = false;
+            err = "Clipboard image handler failed";
+        }
+    } else {
+        err = "Clipboard image handling is unavailable";
+    }
+
+    try {
+        json done;
+        done["t"] = "clip_img_done";
+        done["id"] = id;
+        done["ok"] = ok;
+        done["w"] = ok ? w : 0;
+        done["h"] = ok ? h : 0;
+        if (!ok) {
+            if (err.empty()) err = "Failed to place clipboard image";
+            done["message"] = err;
+        }
+        sendText(dumpJson(done));
+    } catch (...) {
     }
 }
 

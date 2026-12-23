@@ -744,6 +744,14 @@ void RtcSession::handleMessage(const std::string& text) {
             if (m_callbacks.onClipboard) {
                 m_callbacks.onClipboard(j["text"].get<std::string>());
             }
+            const std::string clipId = j.value("id", std::string());
+            if (!clipId.empty()) {
+                nlohmann::json ack;
+                ack["t"] = "clip_ack";
+                ack["id"] = clipId;
+                ack["ok"] = true;
+                sendControlJson(dumpJson(ack));
+            }
         }
     } else if (t == "kf") {
         m_statKfCmd.fetch_add(1, std::memory_order_relaxed);

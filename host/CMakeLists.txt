@@ -157,6 +157,7 @@ target_link_libraries(campusdesk_host PRIVATE
     shell32
     user32
     ole32
+    windowscodecs
     bcrypt
     crypt32
 )

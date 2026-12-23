@@ -178,6 +178,9 @@ Created by Host with `ordered = true`.
   `{"t":"reset"}`
 - Clipboard sync (bidirectional):
   `{"t":"clip","text":"copied text"}`
+  `"id"` is optional (Client -> Host). When present, the Host replies on the same `control` DataChannel once the text has been placed on the Windows clipboard:
+  `{"t":"clip_ack","id":"c1","ok":true}`
+  On failure the Host replies `{"t":"clip_ack","id":"c1","ok":false,"message":"..."}`. Images are NOT sent as `clip` text; see 3.4.7 for the chunked clipboard image protocol on `file-transfer`.
 - Keyframe request (Client -> Host):
   `{"t":"kf"}`
 - Stats / RTT Ping-Pong:
@@ -274,6 +277,35 @@ Host -> Client:
 {"t":"f_err","id":"u1","code":"too_large","message":"File exceeds the maximum allowed size"}
 ```
 Error codes: `too_large`, `busy`, `invalid_name`, `not_found`, `size_mismatch`, `io_error`.
+
+#### 3.4.7 Clipboard image transfer (Client -> Host)
+Clipboard images (e.g. a copied screenshot as `image/png`) are uploaded over the same `file-transfer` DataChannel using chunked binary frames, mutually exclusive with any active `f_put_*` upload (overlapping requests are rejected with `busy`). Maximum image size: `kMaxClipImageBytes` = `26214400` bytes (25 MiB). Chunk size: `16384` bytes.
+
+1. Start:
+   Client -> Host:
+   ```json
+   {"t":"clip_img_start","id":"ci1","size":12345,"mime":"image/png"}
+   ```
+   `id` must be non-empty and `0 < size <= 26214400`; the Host rejects with `{"t":"clip_img_done","id":"ci1","ok":false,"code":"busy","message":"..."}` when another upload or clipboard image is active (other failure codes: `invalid_name` for empty `id`, `too_large` for size out of range). On success the Host reserves the buffer and replies:
+   ```json
+   {"t":"clip_img_ack","id":"ci1","chunkSize":16384}
+   ```
+2. Binary data:
+   Client -> Host sends zero or more binary frames carrying raw image bytes (typically `chunkSize` bytes, final frame may be shorter). If a frame would make the received total exceed `size`, the Host aborts the clipboard image and replies:
+   ```json
+   {"t":"clip_img_done","id":"ci1","ok":false,"message":"Image exceeded declared size"}
+   ```
+3. End:
+   Client -> Host:
+   ```json
+   {"t":"clip_img_end","id":"ci1"}
+   ```
+   The Host verifies the id matches the active clipboard image and that exactly `size` bytes were received (`size_mismatch` / `invalid_id` otherwise), then decodes/places the image onto the Windows clipboard and replies:
+   ```json
+   {"t":"clip_img_done","id":"ci1","ok":true,"w":1920,"h":1080}
+   ```
+   On decode/clipboard failure it replies `{"t":"clip_img_done","id":"ci1","ok":false,"w":0,"h":0,"message":"..."}`.
+4. Cancel: `{"t":"f_cancel","id":"ci1"}` discards the in-progress clipboard image; no response frame is sent. Closing the DataChannel or shutting down the host also discards any in-progress clipboard image.
 
 ---
 

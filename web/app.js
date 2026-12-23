@@ -68,6 +68,7 @@ const els = {
   kbDock: $('kbDock'),
   btnKeyboardDone: $('btnKeyboardDone'),
   liveKeyInput: $('liveKeyInput'),
+  pasteCatcher: $('pasteCatcher'),
 
   clipBanner: $('clipBanner'),
   clipBannerText: $('clipBannerText'),
@@ -149,6 +150,13 @@ const state = {
   decoderImpl: '',
   zeroWidthSince: 0,
   lastClip: '',
+  lastLocalClipSig: '',
+  lastRemoteClipText: '',
+  clipSyncBusy: false,
+  pendingClipAcks: new Map(),
+  pendingClipImg: null,
+  ctrlHeldPhysical: false,
+  pendingCtrlVPaste: null,
 
   pingTimer: null,
   statsTimer: null,
@@ -677,6 +685,9 @@ function connectToHost(host) {
   state.decoderImpl = '';
   state.zeroWidthSince = 0;
   state.pendingCandidates = [];
+  resetClipboardSyncState();
+  state.lastLocalClipSig = '';
+  state.lastRemoteClipText = '';
 
   els.overlay.classList.add('hidden');
   els.stage.classList.remove('hidden');
@@ -733,6 +744,7 @@ function closePeer() {
   stopTimers();
   clearSessionConnectTimers();
   resetFileTransferState();
+  resetClipboardSyncState();
 
   for (const dc of [mdc, cdc, fdc]) {
     if (!dc) continue;
@@ -790,6 +802,9 @@ function endSession(reason, notifyServer = true) {
   closePeer();
   clearSessionConnectTimers();
   resetFileTransferState();
+  resetClipboardSyncState();
+  state.lastLocalClipSig = '';
+  state.lastRemoteClipText = '';
   clearStickyModifiers(false);
   closeLiveKeyboard();
 
@@ -1059,6 +1074,14 @@ function handleControlMessage(data) {
     case 'clip':
       if (typeof msg.text === 'string') handleRemoteClip(msg.text);
       break;
+
+    case 'clip_ack': {
+      const pending = state.pendingClipAcks.get(msg.id);
+      if (pending) {
+        pending.resolve({ ok: msg.ok !== false, id: msg.id, msg });
+      }
+      break;
+    }
 
     default:
       break;
@@ -1759,6 +1782,10 @@ function onWheel(e) {
 
 function onPointerDown(e) {
   if (!state.inSession) return;
+  if (focusClipSyncPending) {
+    focusClipSyncPending = false;
+    tryAutoReadLocalClipboard(true);
+  }
   if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
     els.remoteVideo.play().catch(() => {});
   }
@@ -1915,6 +1942,9 @@ function isBrowserLocalShortcut(e, code) {
 
 function onKeyDown(e) {
   if (!state.inSession) return;
+  const code = e.code || e.key || '';
+  if (code === 'ControlLeft' || code === 'ControlRight') state.ctrlHeldPhysical = true;
+  if (e.target === els.pasteCatcher) return;
   if (isFilePanelTarget(e.target)) return;
   if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
     els.remoteVideo.play().catch(() => {});
@@ -1922,12 +1952,29 @@ function onKeyDown(e) {
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
-  const code = e.code || e.key || '';
   if (e.altKey && !e.ctrlKey && !e.metaKey && code === 'Backquote') {
     e.preventDefault();
     e.stopPropagation();
     state.remoteAltTabActive = true;
     sendControl({ t: 'kb', code: 'Tab', vk: 9, d: 1 });
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && code === 'KeyV') {
+    if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+      e.preventDefault();
+      e.stopPropagation();
+      (async () => {
+        try {
+          await tryAutoReadLocalClipboard(true);
+        } catch (err) {
+          /* ignore */
+        }
+        sendRemotePasteCombo();
+      })();
+      return;
+    }
+    e.stopPropagation();
+    beginHttpCtrlVPaste();
     return;
   }
   if (!state.keyboardLocked && !isFullscreen() && isBrowserLocalShortcut(e, code)) {
@@ -1942,11 +1989,19 @@ function onKeyDown(e) {
 
 function onKeyUp(e) {
   if (!state.inSession) return;
+  const code = e.code || e.key || '';
+  if (code === 'ControlLeft' || code === 'ControlRight') state.ctrlHeldPhysical = false;
+  if (e.target === els.pasteCatcher) {
+    if (code === 'ControlLeft' || code === 'ControlRight') {
+      const vk = codeToVk(code, e.keyCode);
+      sendControl({ t: 'kb', code, vk, d: 0 });
+    }
+    return;
+  }
   if (isFilePanelTarget(e.target)) return;
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
-  const code = e.code || e.key || '';
   if (code === 'Backquote' && state.remoteAltTabActive) {
     e.preventDefault();
     e.stopPropagation();
@@ -2658,10 +2713,457 @@ function pushClipboardText(text) {
 }
 
 let clipBannerTimer = null;
+let focusClipSyncPending = false;
+let clipIdSeq = 0;
+
+function nextClipId(prefix) {
+  clipIdSeq += 1;
+  return `${prefix}_${Date.now().toString(36)}_${clipIdSeq}`;
+}
+
+function fnv1a32(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function fnv1a32Bytes(bytes) {
+  const len = bytes.length;
+  let h = 0x811c9dc5;
+  if (len > 0) {
+    h ^= len;
+    h = Math.imul(h, 0x01000193);
+  }
+  const maxSamples = 65536;
+  const step = len > maxSamples ? Math.ceil(len / maxSamples) : 1;
+  for (let i = 0; i < len; i += step) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  if (len > 1) {
+    h ^= bytes[len - 1];
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+async function ensurePngBytes(blob) {
+  if (!blob) return null;
+  if (blob.type === 'image/png') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width || 1;
+    canvas.height = bitmap.height || 1;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('canvas 2d unavailable');
+    ctx.drawImage(bitmap, 0, 0);
+    const pngBlob = await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))),
+        'image/png'
+      );
+    });
+    return new Uint8Array(await pngBlob.arrayBuffer());
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      try {
+        bitmap.close();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function sendClipboardTextWithAck(text, timeoutMs = 600) {
+  return new Promise((resolve) => {
+    const dc = state.ctrlDC;
+    if (!dc || dc.readyState !== 'open') {
+      resolve({ ok: false, error: 'control channel not ready' });
+      return;
+    }
+    const id = nextClipId('clip');
+    let settled = false;
+    const entry = {
+      timer: null,
+      resolve: (value) => {
+        if (settled) return;
+        settled = true;
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        const cur = state.pendingClipAcks.get(id);
+        if (cur) state.pendingClipAcks.delete(id);
+        resolve(value);
+      },
+    };
+    entry.timer = setTimeout(() => {
+      entry.resolve({ ok: false, error: 'clip_ack timeout' });
+    }, timeoutMs);
+    state.pendingClipAcks.set(id, entry);
+    try {
+      dc.send(JSON.stringify({ t: 'clip', text, id }));
+    } catch (err) {
+      entry.resolve({ ok: false, error: 'send failed' });
+    }
+  });
+}
+
+function sendClipboardImageToHost(pngBytes, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const dc = state.fileDC;
+    if (!dc || dc.readyState !== 'open') {
+      resolve({ ok: false, error: 'file channel not ready' });
+      return;
+    }
+    if (state.activeUpload || state.activeDownload) {
+      resolve({ ok: false, error: 'transfer busy' });
+      return;
+    }
+    if (state.pendingClipImg) {
+      resolve({ ok: false, error: 'clipboard image busy' });
+      return;
+    }
+    const bytes = pngBytes;
+    const size = bytes ? bytes.length : 0;
+    if (size <= 0 || size > 25 * 1024 * 1024) {
+      resolve({ ok: false, error: 'image size out of range' });
+      return;
+    }
+
+    const id = nextClipId('cimg');
+    let settled = false;
+    let timer = null;
+    let ackMsg = null;
+    let doneMsg = null;
+    let ackResolve = null;
+    let doneResolve = null;
+
+    const pending = {
+      id,
+      onAck: (m) => {
+        ackMsg = m;
+        if (ackResolve) {
+          const r = ackResolve;
+          ackResolve = null;
+          r(m);
+        }
+      },
+      onDone: (m) => {
+        doneMsg = m;
+        if (!ackMsg && ackResolve) {
+          const r = ackResolve;
+          ackResolve = null;
+          r(null);
+        }
+        if (doneResolve) {
+          const r = doneResolve;
+          doneResolve = null;
+          r(m);
+        }
+      },
+      fail: (err) => {
+        finish({ ok: false, error: err || 'clipboard image failed' });
+      },
+    };
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (state.pendingClipImg === pending) state.pendingClipImg = null;
+      resolve(value);
+    };
+
+    const armTimer = (ms) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        finish({ ok: false, error: 'host did not acknowledge clipboard image' });
+      }, ms);
+    };
+
+    const waitAck = new Promise((res) => {
+      if (ackMsg) res(ackMsg);
+      else ackResolve = res;
+    });
+    const waitDone = new Promise((res) => {
+      if (doneMsg) res(doneMsg);
+      else doneResolve = res;
+    });
+
+    state.pendingClipImg = pending;
+    armTimer(timeoutMs);
+
+    (async () => {
+      try {
+        if (!sendFileJSON({ t: 'clip_img_start', id, size, mime: 'image/png' })) {
+          finish({ ok: false, error: 'file channel closed' });
+          return;
+        }
+        const ack = await waitAck;
+        if (settled) return;
+        if (!ack) {
+          finish({
+            ok: false,
+            message: (doneMsg && doneMsg.message) || 'host rejected clipboard image',
+          });
+          return;
+        }
+        armTimer(Math.max(timeoutMs, 4000 + Math.ceil(size / 65536) * 200));
+        const rawChunk = Number(ack.chunkSize);
+        const chunkSize =
+          Number.isFinite(rawChunk) && rawChunk > 0
+            ? Math.min(Math.floor(rawChunk), 65536)
+            : FILE_CHUNK_FALLBACK;
+        let offset = 0;
+        while (offset < size) {
+          if (settled) return;
+          const cur = state.fileDC;
+          if (!cur || cur.readyState !== 'open') {
+            finish({ ok: false, error: 'file channel closed' });
+            return;
+          }
+          if (cur.bufferedAmount > FILE_BUFFER_LIMIT) {
+            await waitBufferedLow(cur, pending);
+            continue;
+          }
+          const end = Math.min(offset + chunkSize, size);
+          const chunk = bytes.slice(offset, end);
+          cur.send(chunk.buffer);
+          offset = end;
+        }
+        if (settled) return;
+        if (!sendFileJSON({ t: 'clip_img_end', id })) {
+          finish({ ok: false, error: 'file channel closed' });
+          return;
+        }
+        const done = await waitDone;
+        if (settled) return;
+        if (done && done.ok === true) {
+          finish({
+            ok: true,
+            w: Number(done.w) || 0,
+            h: Number(done.h) || 0,
+          });
+        } else {
+          finish({
+            ok: false,
+            message: (done && done.message) || 'host failed to place image',
+          });
+        }
+      } catch (err) {
+        finish({
+          ok: false,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+    })();
+  });
+}
+
+async function syncClipboardPayload(payload, options = {}) {
+  const silent = Boolean(options && options.silent);
+  const text = payload && typeof payload.text === 'string' ? payload.text : '';
+  const imageBlob = payload && payload.imageBlob ? payload.imageBlob : null;
+
+  if (imageBlob) {
+    if (state.clipSyncBusy) return { synced: false };
+    if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
+      return { synced: false };
+    }
+    state.clipSyncBusy = true;
+    try {
+      let pngBytes = null;
+      try {
+        pngBytes = await ensurePngBytes(imageBlob);
+      } catch (err) {
+        return { synced: false };
+      }
+      if (!pngBytes || !pngBytes.length) return { synced: false };
+      const sig = 'i:' + pngBytes.length + ':' + fnv1a32Bytes(pngBytes);
+      if (sig === state.lastLocalClipSig) return { synced: false };
+      const res = await sendClipboardImageToHost(pngBytes);
+      if (res && res.ok) {
+        state.lastLocalClipSig = sig;
+        if (!silent) {
+          showToast(`已同步本机截图 → 被控端 (${res.w}×${res.h})`, 'ok', 2000);
+        }
+        return { synced: true };
+      }
+      return { synced: false };
+    } finally {
+      state.clipSyncBusy = false;
+    }
+  }
+
+  if (typeof text === 'string' && text.length > 0) {
+    if (text === state.lastRemoteClipText) return { synced: false };
+    const sig = 't:' + text.length + ':' + fnv1a32(text);
+    if (sig === state.lastLocalClipSig) return { synced: false };
+    if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
+      return { synced: false };
+    }
+    state.clipSyncBusy = true;
+    try {
+      const res = await sendClipboardTextWithAck(text);
+      state.lastLocalClipSig = sig;
+      if (!silent && res && res.ok) {
+        showToast('已同步本机文字 → 被控端', 'ok', 1500);
+      }
+      return { synced: true };
+    } finally {
+      state.clipSyncBusy = false;
+    }
+  }
+
+  return { synced: false };
+}
+
+async function tryAutoReadLocalClipboard(silent = true) {
+  if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
+    return { synced: false };
+  }
+  if (state.clipSyncBusy) return { synced: false };
+  if (!navigator.clipboard) return { synced: false };
+
+  let text = '';
+  let imageBlob = null;
+  try {
+    if (typeof navigator.clipboard.read === 'function') {
+      const items = await navigator.clipboard.read();
+      for (const item of items || []) {
+        if (!item || !Array.isArray(item.types)) continue;
+        const imageType = item.types.find(
+          (t) => typeof t === 'string' && t.startsWith('image/')
+        );
+        if (!imageType) continue;
+        let blob = null;
+        try {
+          blob = await item.getType(imageType);
+          if (imageType !== 'image/png' && item.types.includes('image/png')) {
+            const pngBlob = await item.getType('image/png');
+            if (pngBlob) blob = pngBlob;
+          }
+        } catch (err) {
+          blob = null;
+        }
+        if (blob) {
+          imageBlob = blob;
+          break;
+        }
+      }
+      if (!imageBlob) {
+        for (const item of items || []) {
+          if (!item || !Array.isArray(item.types)) continue;
+          if (!item.types.includes('text/plain')) continue;
+          try {
+            const blob = await item.getType('text/plain');
+            text = await blob.text();
+          } catch (err) {
+            text = '';
+          }
+          if (text) break;
+        }
+      }
+    }
+    if (!imageBlob && !text && typeof navigator.clipboard.readText === 'function') {
+      text = await navigator.clipboard.readText();
+    }
+  } catch (err) {
+    return { synced: false };
+  }
+
+  if (!imageBlob && (!text || !text.length)) return { synced: false };
+  return syncClipboardPayload({ text, imageBlob }, { silent });
+}
+
+function sendRemotePasteCombo() {
+  if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') return;
+  const vk = codeToVk('KeyV');
+  if (state.ctrlHeldPhysical) {
+    sendControl({ t: 'kb', code: 'KeyV', vk, d: 1 });
+    sendControl({ t: 'kb', code: 'KeyV', vk, d: 0 });
+  } else {
+    sendControl({ t: 'kb', code: 'ControlLeft', vk: 162, d: 1 });
+    sendControl({ t: 'kb', code: 'KeyV', vk, d: 1 });
+    sendControl({ t: 'kb', code: 'KeyV', vk, d: 0 });
+    sendControl({ t: 'kb', code: 'ControlLeft', vk: 162, d: 0 });
+  }
+}
+
+function beginHttpCtrlVPaste() {
+  if (state.pendingCtrlVPaste) {
+    clearTimeout(state.pendingCtrlVPaste.timer);
+    state.pendingCtrlVPaste = null;
+  }
+  const pending = { timer: null };
+  pending.timer = setTimeout(() => {
+    if (state.pendingCtrlVPaste !== pending) return;
+    state.pendingCtrlVPaste = null;
+    if (els.pasteCatcher) els.pasteCatcher.innerHTML = '';
+    try {
+      els.inputLayer.focus({ preventScroll: true });
+    } catch (err) {
+      /* ignore */
+    }
+    sendRemotePasteCombo();
+  }, 150);
+  state.pendingCtrlVPaste = pending;
+  try {
+    if (els.pasteCatcher) {
+      els.pasteCatcher.innerHTML = '';
+      els.pasteCatcher.focus({ preventScroll: true });
+    }
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+function resetClipboardSyncState() {
+  for (const [id, entry] of Array.from(state.pendingClipAcks.entries())) {
+    state.pendingClipAcks.delete(id);
+    try {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error: 'session closed' });
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  state.pendingClipAcks.clear();
+  if (state.pendingClipImg) {
+    const pending = state.pendingClipImg;
+    state.pendingClipImg = null;
+    try {
+      pending.fail('session closed');
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  if (state.pendingCtrlVPaste) {
+    clearTimeout(state.pendingCtrlVPaste.timer);
+    state.pendingCtrlVPaste = null;
+  }
+  if (els.pasteCatcher) els.pasteCatcher.innerHTML = '';
+  state.clipSyncBusy = false;
+  state.ctrlHeldPhysical = false;
+  focusClipSyncPending = false;
+}
 
 async function handleRemoteClip(text) {
   if (typeof text !== 'string' || !text) return;
   state.lastClip = text;
+  state.lastRemoteClipText = text;
   const preview = text.length > 140 ? text.slice(0, 140) + '…' : text;
   els.clipBannerText.textContent = preview;
   els.clipBanner.classList.remove('hidden');
@@ -2673,6 +3175,7 @@ async function handleRemoteClip(text) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
+      state.lastLocalClipSig = 't:' + text.length + ':' + fnv1a32(text);
       showToast('Remote clipboard copied', 'ok');
       return;
     }
@@ -3288,6 +3791,18 @@ function handleFileMessage(data) {
       resolveFileWaiter(msg.id, 'f_put_done', msg);
       break;
 
+    case 'clip_img_ack': {
+      const pending = state.pendingClipImg;
+      if (pending && msg.id === pending.id) pending.onAck(msg);
+      break;
+    }
+
+    case 'clip_img_done': {
+      const pending = state.pendingClipImg;
+      if (pending && msg.id === pending.id) pending.onDone(msg);
+      break;
+    }
+
     case 'f_get_start': {
       const dl = state.activeDownload;
       if (!dl || msg.id !== dl.id) break;
@@ -3349,6 +3864,10 @@ function handleFileMessage(data) {
       let matched = false;
       if (errId) {
         if (rejectFileWaiters(errId, err)) matched = true;
+        if (state.pendingClipImg && state.pendingClipImg.id === errId) {
+          state.pendingClipImg.fail(text);
+          matched = true;
+        }
         const up = state.activeUpload;
         if (up && up.id === errId) {
           matched = true;
@@ -3559,6 +4078,53 @@ function wireEvents() {
 
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
+  window.addEventListener('focus', () => {
+    if (!state.inSession) return;
+    focusClipSyncPending = true;
+    tryAutoReadLocalClipboard(true);
+  });
+  document.addEventListener('paste', async (ev) => {
+    const pending = state.pendingCtrlVPaste;
+    if (!pending) return;
+    ev.preventDefault();
+    if (pending.timer) clearTimeout(pending.timer);
+    state.pendingCtrlVPaste = null;
+    try {
+      if (els.pasteCatcher) els.pasteCatcher.innerHTML = '';
+      els.inputLayer.focus({ preventScroll: true });
+    } catch (err) {
+      /* ignore */
+    }
+    let text = '';
+    let imageBlob = null;
+    try {
+      const cd = ev.clipboardData;
+      if (cd && cd.items && cd.items.length) {
+        for (const item of cd.items) {
+          if (item && typeof item.type === 'string' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) {
+              imageBlob = f;
+              break;
+            }
+          }
+        }
+      }
+      if (!imageBlob) {
+        text = (cd && cd.getData('text/plain')) || '';
+      }
+    } catch (err) {
+      /* ignore */
+    }
+    try {
+      if (imageBlob || text) {
+        await syncClipboardPayload({ text, imageBlob }, { silent: true });
+      }
+    } catch (err) {
+      /* ignore */
+    }
+    sendRemotePasteCombo();
+  });
   document.addEventListener('fullscreenchange', onFullscreenChange);
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
@@ -3579,6 +4145,10 @@ function wireEvents() {
       pressedButtons.clear();
     } else if (document.visibilityState === 'visible') {
       onAppResume();
+      if (state.inSession) {
+        focusClipSyncPending = true;
+        tryAutoReadLocalClipboard(true);
+      }
     }
   });
   window.addEventListener('pageshow', (ev) => {
@@ -3767,6 +4337,8 @@ function wireEvents() {
     const text = state.lastClip || els.clipBannerText.textContent || '';
     try {
       await navigator.clipboard.writeText(text);
+      state.lastRemoteClipText = text;
+      state.lastLocalClipSig = 't:' + text.length + ':' + fnv1a32(text);
       showToast('Copied to clipboard', 'ok');
       els.clipBanner.classList.add('hidden');
     } catch (err) {

@@ -938,12 +938,18 @@ int runSelfTest(const Options& opt) {
                 ftOk ? "OK" : "FAIL", (!ftOk && !ftErr.empty()) ? " - " : "",
                 (!ftOk && !ftErr.empty()) ? ftErr.c_str() : "");
 
+    std::string clipImgErr;
+    const bool clipImgOk = WinInput::runClipboardImageSelfTest(&clipImgErr);
+    std::printf("[self-test] clipboard image WIC decode: %s%s%s\n", clipImgOk ? "OK" : "FAIL",
+                (!clipImgOk && !clipImgErr.empty()) ? " - " : "",
+                (!clipImgOk && !clipImgErr.empty()) ? clipImgErr.c_str() : "");
+
     const bool profileValid = (spsProfileIdc == 0x42);
     const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
-                      profileValid && pixelsValid && mtuOk && ftOk;
+                      profileValid && pixelsValid && mtuOk && ftOk && clipImgOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -1446,6 +1452,19 @@ int main(int argc, char** argv) {
                 ftCb.bufferedAmount = [weakSession]() -> size_t {
                     auto s = weakSession.lock();
                     return s ? s->fileBufferedAmount() : 0;
+                };
+                ftCb.onClipboardImage = [&input, clientId](
+                                            const uint8_t* data, size_t size, int* outW,
+                                            int* outH, std::string* err) -> bool {
+                    const bool ok = input.setClipboardImagePng(data, size, outW, outH, err);
+                    if (ok) {
+                        logLine("clipboard image synced from %s: %dx%d (%zu bytes)",
+                                clientId.c_str(), outW ? *outW : 0, outH ? *outH : 0, size);
+                    } else {
+                        logLine("clipboard image sync failed from %s: %s", clientId.c_str(),
+                                (err && !err->empty()) ? err->c_str() : "unknown");
+                    }
+                    return ok;
                 };
                 ftCb.onFileReceived = [clientId, notify = opt.notify, &notifyUser](
                                           const std::string& name, uint64_t size,

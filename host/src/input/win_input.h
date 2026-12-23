@@ -39,6 +39,15 @@ public:
     bool setClipboardText(const std::string& utf8);
     bool pollClipboardChange(std::string& outUtf8);
 
+    // Decodes PNG/image bytes via Windows Imaging Component (WIC) and writes both
+    // CF_DIB and registered "PNG" formats to the Windows clipboard.
+    bool setClipboardImagePng(const uint8_t* data, size_t size, int* outWidth = nullptr,
+                              int* outHeight = nullptr, std::string* error = nullptr);
+
+    // Offline self-test: decodes a tiny embedded 2x2 PNG via WIC into a CF_DIB buffer
+    // without touching the real Windows clipboard.
+    static bool runClipboardImageSelfTest(std::string* error = nullptr);
+
 private:
     struct HeldKey {
         uint16_t vk = 0;

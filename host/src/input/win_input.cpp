@@ -1,5 +1,10 @@
 #include "input/win_input.h"
 
+#include <objbase.h>
+#include <initguid.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -162,6 +167,125 @@ bool isExtendedVk(uint16_t vk) {
         default:
             return false;
     }
+}
+
+struct CoInitScope {
+    bool owned = false;
+
+    CoInitScope() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        owned = SUCCEEDED(hr);
+    }
+    ~CoInitScope() {
+        if (owned) CoUninitialize();
+    }
+    CoInitScope(const CoInitScope&) = delete;
+    CoInitScope& operator=(const CoInitScope&) = delete;
+};
+
+bool decodeImageToDib(const uint8_t* data, size_t size, std::vector<uint8_t>& outDib, int& outW,
+                      int& outH, std::string* error) {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+
+    outDib.clear();
+    outW = 0;
+    outH = 0;
+
+    if (data == nullptr || size == 0) {
+        return fail("empty image data");
+    }
+    if (size > 32u * 1024u * 1024u) {
+        return fail("image data too large");
+    }
+
+    CoInitScope co;
+
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(factory.GetAddressOf()));
+    if (FAILED(hr) || !factory) {
+        return fail("CoCreateInstance WICImagingFactory failed");
+    }
+
+    ComPtr<IWICStream> stream;
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr) || !stream) {
+        return fail("CreateStream failed");
+    }
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(data), static_cast<DWORD>(size));
+    if (FAILED(hr)) {
+        return fail("InitializeFromMemory failed");
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                                          &decoder);
+    if (FAILED(hr) || !decoder) {
+        return fail("CreateDecoderFromStream failed");
+    }
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) {
+        return fail("GetFrame failed");
+    }
+
+    UINT w = 0;
+    UINT h = 0;
+    hr = frame->GetSize(&w, &h);
+    if (FAILED(hr)) {
+        return fail("GetSize failed");
+    }
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        return fail("unsupported image dimensions");
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr) || !converter) {
+        return fail("CreateFormatConverter failed");
+    }
+    hr = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone,
+                               nullptr, 0.0, WICBitmapPaletteTypeMedianCut);
+    if (FAILED(hr)) {
+        return fail("FormatConverter Initialize failed");
+    }
+
+    const size_t stride = static_cast<size_t>(w) * 4u;
+    const size_t pixelBytes = stride * static_cast<size_t>(h);
+    std::vector<uint8_t> topDown(pixelBytes);
+    hr = converter->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixelBytes),
+                               topDown.data());
+    if (FAILED(hr)) {
+        return fail("CopyPixels failed");
+    }
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h); // positive => bottom-up DIB
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+
+    outDib.resize(sizeof(BITMAPINFOHEADER) + pixelBytes);
+    std::memcpy(outDib.data(), &bih, sizeof(BITMAPINFOHEADER));
+    uint8_t* dst = outDib.data() + sizeof(BITMAPINFOHEADER);
+    for (int y = static_cast<int>(h) - 1; y >= 0; --y) {
+        const uint8_t* src = topDown.data() + static_cast<size_t>(y) * stride;
+        std::memcpy(dst, src, stride);
+        dst += stride;
+    }
+
+    outW = static_cast<int>(w);
+    outH = static_cast<int>(h);
+    return true;
 }
 
 } // namespace
@@ -497,5 +621,120 @@ bool WinInput::pollClipboardChange(std::string& outUtf8) {
         m_clipLastText = text;
     }
     outUtf8 = std::move(text);
+    return true;
+}
+
+bool WinInput::setClipboardImagePng(const uint8_t* data, size_t size, int* outWidth,
+                                    int* outHeight, std::string* error) {
+    std::vector<uint8_t> dib;
+    int w = 0;
+    int h = 0;
+    if (!decodeImageToDib(data, size, dib, w, h, error)) {
+        return false;
+    }
+
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(m_clipMutex);
+        if (!openClipboardRetry()) {
+            if (error) *error = "OpenClipboard failed";
+            return false;
+        }
+
+        if (EmptyClipboard()) {
+            bool dibOk = false;
+            HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dib.size());
+            if (hDib) {
+                void* ptr = GlobalLock(hDib);
+                if (ptr) {
+                    std::memcpy(ptr, dib.data(), dib.size());
+                    GlobalUnlock(hDib);
+                    if (SetClipboardData(CF_DIB, hDib)) {
+                        dibOk = true;
+                        hDib = nullptr; // ownership transferred to clipboard
+                    }
+                }
+                if (hDib) {
+                    GlobalFree(hDib);
+                }
+            }
+
+            bool pngOk = true;
+            static const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+            if (pngFmt != 0) {
+                pngOk = false;
+                HGLOBAL hPng = GlobalAlloc(GMEM_MOVEABLE, size);
+                if (hPng) {
+                    void* ptr = GlobalLock(hPng);
+                    if (ptr) {
+                        std::memcpy(ptr, data, size);
+                        GlobalUnlock(hPng);
+                        if (SetClipboardData(pngFmt, hPng)) {
+                            pngOk = true;
+                            hPng = nullptr; // ownership transferred to clipboard
+                        }
+                    }
+                    if (hPng) {
+                        GlobalFree(hPng);
+                    }
+                }
+            }
+
+            ok = dibOk && pngOk;
+        }
+        CloseClipboard();
+
+        if (ok) {
+            const DWORD seq = GetClipboardSequenceNumber();
+            m_clipIgnoreSeq = seq;
+            m_clipLastSeq = seq;
+            m_clipLastText.clear();
+        }
+    }
+
+    if (!ok) {
+        if (error && error->empty()) *error = "clipboard write failed";
+        return false;
+    }
+    if (outWidth) *outWidth = w;
+    if (outHeight) *outHeight = h;
+    return true;
+}
+
+bool WinInput::runClipboardImageSelfTest(std::string* error) {
+    // Minimal valid 2x2 RGBA PNG (red top row, green bottom row).
+    static const uint8_t kPng[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xB6, 0x0D, 0x24, 0x00, 0x00, 0x00,
+        0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+        0x1F, 0x0C, 0x41, 0x04, 0x00, 0x28, 0xE5, 0x05, 0xFB, 0xE2, 0x2D, 0x46,
+        0x50, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+        0x82,
+    };
+
+    std::vector<uint8_t> dib;
+    int w = 0;
+    int h = 0;
+    std::string err;
+    if (!decodeImageToDib(kPng, sizeof(kPng), dib, w, h, &err)) {
+        if (error) *error = err.empty() ? "WIC decode failed" : err;
+        return false;
+    }
+
+    const size_t expected = sizeof(BITMAPINFOHEADER) + 2u * 2u * 4u;
+    if (w != 2 || h != 2 || dib.size() != expected) {
+        if (error) *error = "unexpected decoded image dimensions";
+        return false;
+    }
+
+    BITMAPINFOHEADER bih{};
+    std::memcpy(&bih, dib.data(), sizeof(BITMAPINFOHEADER));
+    if (bih.biSize != sizeof(BITMAPINFOHEADER) || bih.biWidth != 2 || bih.biHeight != 2 ||
+        bih.biPlanes != 1 || bih.biBitCount != 32 || bih.biCompression != BI_RGB ||
+        bih.biSizeImage != 16u) {
+        if (error) *error = "unexpected CF_DIB header";
+        return false;
+    }
     return true;
 }
