@@ -42,8 +42,11 @@ struct Options {
     std::string token = "campusdesk";
     std::string hostId;
     std::string hostName;
+    std::string mode = "crisp";
     int fps = 60;
-    int bitrate = 4000;
+    int bitrate = 12000;
+    bool bitrateExplicit = false;
+    int maxQp = -1;
     int monitor = 0;
     int maxClients = 2;
     std::vector<std::string> stun;
@@ -280,8 +283,10 @@ void printUsage(const char* exe) {
         "  --token <token>    Shared auth token (default campusdesk)\n"
         "  --host-id <id>     Host ID (default sanitized computer name)\n"
         "  --name <name>      Display name (default computer name)\n"
+        "  --mode <mode>      Encoder mode: crisp (PeakVbr, 12000 kbps) or balanced (Cbr, 4000 kbps) (default crisp)\n"
         "  --fps <n>          Target frame rate (default 60)\n"
-        "  --bitrate <kbps>   Target bitrate in kbps (default 4000)\n"
+        "  --bitrate <kbps>   Target bitrate in kbps (default 12000 crisp / 4000 balanced)\n"
+        "  --max-qp <n>       Maximum QP 0-51 (default 24 crisp / 0 balanced)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
         "  --max-clients <n>  Maximum concurrent clients, 1-16 (default 2)\n"
         "  --no-notify        Disable Windows desktop tray notifications\n"
@@ -351,12 +356,27 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         } else if (arg == "--name") {
             if (!needValue()) return false;
             opt.hostName = value;
+        } else if (arg == "--mode") {
+            if (!needValue()) return false;
+            std::string lowered = value;
+            for (char& c : lowered) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (lowered != "crisp" && lowered != "balanced") {
+                std::printf("Invalid --mode value: %s (expected crisp or balanced)\n", value.c_str());
+                return false;
+            }
+            opt.mode = lowered;
         } else if (arg == "--fps") {
             if (!needValue()) return false;
             opt.fps = std::clamp(std::atoi(value.c_str()), 1, 240);
         } else if (arg == "--bitrate") {
             if (!needValue()) return false;
             opt.bitrate = std::clamp(std::atoi(value.c_str()), 100, 200000);
+            opt.bitrateExplicit = true;
+        } else if (arg == "--max-qp") {
+            if (!needValue()) return false;
+            opt.maxQp = std::clamp(std::atoi(value.c_str()), 0, 51);
         } else if (arg == "--monitor") {
             if (!needValue()) return false;
             opt.monitor = std::atoi(value.c_str());
@@ -379,7 +399,26 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             return false;
         }
     }
+    if (!opt.bitrateExplicit) {
+        opt.bitrate = (opt.mode == "balanced") ? 4000 : 12000;
+    }
+    if (opt.maxQp < 0) {
+        opt.maxQp = (opt.mode == "balanced") ? 0 : 24;
+    }
     return true;
+}
+
+MfEncoder::Config makeEncoderConfig(int w, int h, const Options& opt) {
+    MfEncoder::Config cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.fps = opt.fps;
+    cfg.bitrateKbps = opt.bitrate;
+    cfg.rateControl = (opt.mode == "balanced") ? MfEncoder::Config::RateControl::Cbr
+                                                : MfEncoder::Config::RateControl::PeakVbr;
+    cfg.maxQp = opt.maxQp;
+    cfg.quality = (opt.mode == "balanced") ? 75 : 90;
+    return cfg;
 }
 
 // Returns the NAL unit types found in an Annex-B byte stream.
@@ -498,20 +537,16 @@ int runSelfTest(const Options& opt) {
     std::fflush(stdout);
 
     MfEncoder encoder;
-    MfEncoder::Config cfg;
-    cfg.width = capture.width();
-    cfg.height = capture.height();
-    cfg.fps = opt.fps;
-    cfg.bitrateKbps = opt.bitrate;
+    MfEncoder::Config cfg = makeEncoderConfig(capture.width(), capture.height(), opt);
     if (!encoder.init(cfg, &err)) {
         std::printf("[self-test] FAIL: Media Foundation encoder init failed: %s\n", err.c_str());
         return 1;
     }
     std::printf(
-        "[self-test] encoder: \"%s\" hardware=%s async=%s %dx%d @ %d fps, %d kbps\n",
+        "[self-test] encoder: \"%s\" hardware=%s async=%s %dx%d @ %d fps, %d kbps mode=%s maxQp=%d\n",
         encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
         encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(), encoder.fps(),
-        encoder.bitrateKbps());
+        encoder.bitrateKbps(), opt.mode.c_str(), opt.maxQp);
     std::fflush(stdout);
 
     WinInput input;
@@ -997,11 +1032,7 @@ int main(int argc, char** argv) {
                   capture.sourceHeight());
 
     MfEncoder encoder;
-    MfEncoder::Config encCfg;
-    encCfg.width = capture.width();
-    encCfg.height = capture.height();
-    encCfg.fps = opt.fps;
-    encCfg.bitrateKbps = opt.bitrate;
+    MfEncoder::Config encCfg = makeEncoderConfig(capture.width(), capture.height(), opt);
     if (!encoder.init(encCfg, &capErr)) {
         logLine("Media Foundation encoder init failed: %s", capErr.c_str());
         diagWriteLine("encoder init failed: %s", capErr.c_str());
@@ -1014,14 +1045,14 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lock(encoderInfoMutex);
         encoderLabel = encoder.encoderName();
     }
-    logLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps",
+    logLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps mode=%s maxQp=%d",
             encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
             encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(), encoder.fps(),
-            encoder.bitrateKbps());
-    diagWriteLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps",
+            encoder.bitrateKbps(), opt.mode.c_str(), opt.maxQp);
+    diagWriteLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps mode=%s maxQp=%d",
                   encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
                   encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(),
-                  encoder.fps(), encoder.bitrateKbps());
+                  encoder.fps(), encoder.bitrateKbps(), opt.mode.c_str(), opt.maxQp);
 
     WinInput input;
     input.setMonitorRect(capture.monitorRect());
@@ -1551,8 +1582,8 @@ int main(int argc, char** argv) {
             diagWriteLine("FORCE_RESULT force=1 actualKey=%d bytes=%zu encMs=%.2f",
                           out.keyframe ? 1 : 0, out.data.size(), encoder.lastEncodeMs());
         }
-        if (out.data.size() > 120000) {
-            diagWriteLine("frameBytes=%zu > 120000 keyframe=%d", out.data.size(),
+        if (out.data.size() > 300000) {
+            diagWriteLine("frameBytes=%zu > 300000 keyframe=%d", out.data.size(),
                           out.keyframe ? 1 : 0);
         }
 
@@ -1666,11 +1697,8 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     input.setMonitorRect(capture.monitorRect());
-                    MfEncoder::Config newCfg;
-                    newCfg.width = capture.width();
-                    newCfg.height = capture.height();
-                    newCfg.fps = opt.fps;
-                    newCfg.bitrateKbps = opt.bitrate;
+                    MfEncoder::Config newCfg =
+                        makeEncoderConfig(capture.width(), capture.height(), opt);
                     std::string encErr;
                     if (!encoder.init(newCfg, &encErr)) {
                         logLine("monitor switch encoder init failed: %s; restoring monitor %d",
@@ -1678,11 +1706,7 @@ int main(int argc, char** argv) {
                         std::string restErr;
                         if (capture.init(prevMonitor, &restErr)) {
                             input.setMonitorRect(capture.monitorRect());
-                            MfEncoder::Config prevCfg;
-                            prevCfg.width = prevW;
-                            prevCfg.height = prevH;
-                            prevCfg.fps = opt.fps;
-                            prevCfg.bitrateKbps = opt.bitrate;
+                            MfEncoder::Config prevCfg = makeEncoderConfig(prevW, prevH, opt);
                             std::string encRestErr;
                             if (!encoder.init(prevCfg, &encRestErr)) {
                                 logLine("failed to restore encoder: %s", encRestErr.c_str());
@@ -1870,11 +1894,7 @@ int main(int argc, char** argv) {
             if (view.width != encoder.width() || view.height != encoder.height()) {
                 logLine("resolution change: capture %dx%d (encoder was %dx%d), reinitializing",
                         view.width, view.height, encoder.width(), encoder.height());
-                MfEncoder::Config newCfg;
-                newCfg.width = view.width;
-                newCfg.height = view.height;
-                newCfg.fps = opt.fps;
-                newCfg.bitrateKbps = opt.bitrate;
+                MfEncoder::Config newCfg = makeEncoderConfig(view.width, view.height, opt);
                 std::string reErr;
                 if (encoder.init(newCfg, &reErr)) {
                     {

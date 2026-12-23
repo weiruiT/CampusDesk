@@ -25,10 +25,14 @@ struct EncodedFrame {
 class MfEncoder {
 public:
     struct Config {
+        enum class RateControl { PeakVbr, Cbr };
         int width = 1920;
         int height = 1080;
         int fps = 60;
-        int bitrateKbps = 6000;
+        int bitrateKbps = 12000;
+        RateControl rateControl = RateControl::PeakVbr;
+        int maxQp = 24;   // 0 disables explicit MaxQP cap (used by balanced/CBR mode)
+        int quality = 90; // 1..100 quality target for PeakVbr mode
     };
 
     MfEncoder();

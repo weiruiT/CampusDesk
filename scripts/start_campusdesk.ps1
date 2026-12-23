@@ -32,8 +32,11 @@
 .PARAMETER Fps
     Host capture/encode target FPS (default: 60).
 
+.PARAMETER Mode
+    Host quality preset: crisp (12000 kbps, default) or balanced (4000 kbps instant fallback).
+
 .PARAMETER Bitrate
-    Host target bitrate in kbps (default: 4000).
+    Host target bitrate in kbps. 0 (default) picks from -Mode; explicit values override it.
 
 .PARAMETER Monitor
     Host monitor index to capture (default: 0).
@@ -59,7 +62,9 @@ param(
     [int]$Port = 8080,
     [switch]$Https,
     [int]$Fps = 60,
-    [int]$Bitrate = 4000,
+    [ValidateSet("crisp", "balanced")]
+    [string]$Mode = "crisp",
+    [int]$Bitrate = 0,
     [int]$Monitor = 0,
     [int]$MaxClients = 2,
     [string]$Stun = "",
@@ -190,9 +195,16 @@ if ($Fps -lt 1 -or $Fps -gt 240) {
     Write-Host ("[ERROR] Invalid -Fps {0} (expected 1..240)." -f $Fps) -ForegroundColor Red
     exit 1
 }
-if ($Bitrate -lt 100) {
-    Write-Host ("[ERROR] Invalid -Bitrate {0} (expected >= 100 kbps)." -f $Bitrate) -ForegroundColor Red
+if ($Bitrate -ne 0 -and $Bitrate -lt 100) {
+    Write-Host ("[ERROR] Invalid -Bitrate {0} (expected 0 for auto or >= 100 kbps)." -f $Bitrate) -ForegroundColor Red
     exit 1
+}
+$EffectiveBitrate = if ($Bitrate -gt 0) {
+    $Bitrate
+} elseif ($Mode -eq "balanced") {
+    4000
+} else {
+    12000
 }
 if ($MaxClients -lt 1 -or $MaxClients -gt 16) {
     Write-Host ("[ERROR] Invalid -MaxClients {0} (expected 1..16)." -f $MaxClients) -ForegroundColor Red
@@ -342,7 +354,8 @@ if (-not $ServerOnly) {
         "--server", $wsUrl,
         "--token", $Token,
         "--fps", [string]$Fps,
-        "--bitrate", [string]$Bitrate,
+        "--mode", $Mode,
+        "--bitrate", [string]$EffectiveBitrate,
         "--monitor", [string]$Monitor,
         "--max-clients", [string]$MaxClients
     )
@@ -353,6 +366,94 @@ if (-not $ServerOnly) {
         # Self-signed cert with IP SANs: skip CA verification on MbedTLS.
         $hostArgs += @("--insecure-tls")
     }
+}
+
+# ---------------------------------------------------------------------------
+# One-tap pairing URL + terminal QR code (printed after startup at the bottom)
+# ---------------------------------------------------------------------------
+function Show-PairingBlock {
+    param(
+        [string]$WebScheme,
+        [int]$Port,
+        [string]$BestLanIp,
+        [string]$PairingUrl,
+        $LanRecords,
+        [switch]$SkipQr,
+        [switch]$Https,
+        [string]$PythonExe
+    )
+    Write-Host ("-" * 64) -ForegroundColor DarkGray
+    Write-Host " Open on Windows browser / iPad Safari (same campus LAN):" -ForegroundColor Green
+    Write-Host ("   Local  : {0}://localhost:{1}/" -f $WebScheme, $Port)
+    Write-Host " One-tap pairing URL (auto-saves token & clears URL bar):" -ForegroundColor Green
+    Write-Host ("   {0}" -f $PairingUrl) -ForegroundColor Green
+    if ($LanRecords.Count -eq 0) {
+        Write-Host "   (no LAN IPv4/IPv6 address detected; check network adapters)" -ForegroundColor Yellow
+    }
+    foreach ($rec in $LanRecords) {
+        if ($rec.Version -eq 4) {
+            Write-Host ("   IPv4   : {0}://{1}:{2}/   [{3}]" -f $WebScheme, $rec.IP, $Port, $rec.Alias)
+        } else {
+            Write-Host ("   IPv6   : {0}://[{1}]:{2}/   [{3}]" -f $WebScheme, $rec.IP, $Port, $rec.Alias)
+        }
+    }
+    if ($Https) {
+        Write-Host "   iPads need to trust server\cert.pem once (see README.md)." -ForegroundColor DarkYellow
+    }
+    if (-not $SkipQr) {
+        Write-Host ""
+        Write-Host (" Pairing QR ({0}):" -f $BestLanIp) -ForegroundColor Green
+        $qrCode = "import sys`ntry:`n    import segno`n    segno.make(sys.argv[1]).terminal(compact=True)`nexcept Exception as e:`n    print('[CampusDesk] QR unavailable (%s). Install segno: pip install segno' % e)"
+        $prevQrIo = $env:PYTHONIOENCODING
+        try {
+            $prevConsoleOut = [Console]::OutputEncoding
+        } catch {
+            $prevConsoleOut = $null
+        }
+        try {
+            try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+            $env:PYTHONIOENCODING = "utf-8"
+            & $PythonExe -c $qrCode $PairingUrl
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
+        } finally {
+            if ($null -eq $prevQrIo) {
+                Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+            } else {
+                $env:PYTHONIOENCODING = $prevQrIo
+            }
+            if ($null -ne $prevConsoleOut) {
+                try { [Console]::OutputEncoding = $prevConsoleOut } catch { }
+            }
+        }
+    }
+    Write-Host ("=" * 64) -ForegroundColor Cyan
+}
+
+function Get-HealthHostCount {
+    param([string]$Scheme, [int]$Port)
+    $url = "{0}://127.0.0.1:{1}/api/health" -f $Scheme, $Port
+    $prevCallback = $null
+    try {
+        if ($Scheme -eq "https") {
+            $prevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        }
+        $resp = Invoke-RestMethod -Uri $url -TimeoutSec 2 -ErrorAction Stop
+        if ($null -ne $resp -and $null -ne $resp.hosts) {
+            return [int]$resp.hosts
+        }
+    } catch {
+        return -1
+    } finally {
+        if ($Scheme -eq "https") {
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCallback
+        }
+    }
+    return -1
 }
 
 # ---------------------------------------------------------------------------
@@ -374,7 +475,12 @@ if ($Https) {
 if (-not $ServerOnly) {
     Write-Host (" Host        : {0}" -f $HostExe)
     Write-Host (" Host WS URL : {0}" -f $wsUrl)
-    Write-Host (" Host config : fps={0}, bitrate={1} kbps, monitor={2}" -f $Fps, $Bitrate, $Monitor)
+    Write-Host (" Host config : mode={0}, fps={1}, bitrate={2} kbps, monitor={3}" -f $Mode, $Fps, $EffectiveBitrate, $Monitor)
+    if ($Mode -eq "crisp") {
+        Write-Host "               (switch back via -Mode balanced if Wi-Fi stalls)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "               (use -Mode crisp for full 12000 kbps quality)" -ForegroundColor DarkGray
+    }
 }
 if ($hasStun) {
     Write-Host (" STUN/TURN   : {0}" -f $Stun)
@@ -385,57 +491,10 @@ Write-Host (" Server-only : {0}" -f [bool]$ServerOnly)
 Write-Host (" Local URL   : {0}://127.0.0.1:{1}/" -f $webScheme, $Port)
 Write-Host (" Host WS     : {0}" -f $wsUrl)
 Write-Host ("-" * 64) -ForegroundColor DarkGray
-Write-Host " Open on Windows browser / iPad Safari (same campus LAN):" -ForegroundColor Green
-Write-Host ("   Local  : {0}://localhost:{1}/" -f $webScheme, $Port)
+
 $lanRecords = Get-LanAddressRecords
 $bestLanIp = Get-BestLanIPv4 -Records $lanRecords
 $pairingUrl = "{0}://{1}:{2}/#token={3}" -f $webScheme, $bestLanIp, $Port, $Token
-Write-Host " One-tap pairing URL (auto-saves token & clears URL bar):" -ForegroundColor Green
-Write-Host ("   {0}" -f $pairingUrl) -ForegroundColor Green
-if ($lanRecords.Count -eq 0) {
-    Write-Host "   (no LAN IPv4/IPv6 address detected; check network adapters)" -ForegroundColor Yellow
-}
-foreach ($rec in $lanRecords) {
-    if ($rec.Version -eq 4) {
-        Write-Host ("   IPv4   : {0}://{1}:{2}/   [{3}]" -f $webScheme, $rec.IP, $Port, $rec.Alias)
-    } else {
-        Write-Host ("   IPv6   : {0}://[{1}]:{2}/   [{3}]" -f $webScheme, $rec.IP, $Port, $rec.Alias)
-    }
-}
-if ($Https) {
-    Write-Host "   iPads need to trust server\cert.pem once (see README.md)." -ForegroundColor DarkYellow
-}
-if (-not $NoQr) {
-    Write-Host ""
-    Write-Host (" Pairing QR ({0}):" -f $bestLanIp) -ForegroundColor Green
-    $qrCode = "import sys`ntry:`n    import segno`n    segno.make(sys.argv[1]).terminal(compact=True)`nexcept Exception as e:`n    print('[CampusDesk] QR unavailable (%s). Install segno: pip install segno' % e)"
-    $prevQrIo = $env:PYTHONIOENCODING
-    try {
-        $prevConsoleOut = [Console]::OutputEncoding
-    } catch {
-        $prevConsoleOut = $null
-    }
-    try {
-        try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
-        $env:PYTHONIOENCODING = "utf-8"
-        & $Python -c $qrCode $pairingUrl
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
-        }
-    } catch {
-        Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
-    } finally {
-        if ($null -eq $prevQrIo) {
-            Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
-        } else {
-            $env:PYTHONIOENCODING = $prevQrIo
-        }
-        if ($null -ne $prevConsoleOut) {
-            try { [Console]::OutputEncoding = $prevConsoleOut } catch { }
-        }
-    }
-}
-Write-Host $line -ForegroundColor Cyan
 Write-Host ""
 
 # ---------------------------------------------------------------------------
@@ -492,10 +551,23 @@ try {
             Write-Host ("[ERROR] Host exited immediately with code {0}." -f (Get-ExitCodeText $hostProc)) -ForegroundColor Red
             Write-Host "        Run .\host\build\campusdesk_host.exe --self-test for diagnostics." -ForegroundColor Yellow
             $failed = $true
+        } else {
+            # Give uvicorn + host startup logs time to finish, then wait until
+            # /api/health reports the host registered (up to ~3s).
+            Start-Sleep -Milliseconds 1200
+            for ($h = 0; $h -lt 10; $h++) {
+                if ($hostProc.HasExited -or $serverProc.HasExited) { break }
+                $healthHosts = Get-HealthHostCount -Scheme $webScheme -Port $Port
+                if ($healthHosts -ge 1) { break }
+                Start-Sleep -Milliseconds 300
+            }
         }
     }
 
     if (-not $failed) {
+        Show-PairingBlock -WebScheme $webScheme -Port $Port -BestLanIp $bestLanIp `
+            -PairingUrl $pairingUrl -LanRecords $lanRecords -SkipQr:$NoQr `
+            -Https:$Https -PythonExe $Python
         Write-Host "[CampusDesk] Running. Press Ctrl+C to stop." -ForegroundColor Green
         Write-Host ""
         while ($true) {

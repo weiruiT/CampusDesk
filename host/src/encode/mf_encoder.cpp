@@ -74,13 +74,14 @@ VARIANT makeVariantUI4(ULONG value) {
     return v;
 }
 
-void setCodecValue(ICodecAPI* api, const GUID& key, VARIANT value) {
+HRESULT setCodecValue(ICodecAPI* api, const GUID& key, VARIANT value) {
     if (!api) {
         VariantClear(&value);
-        return;
+        return E_POINTER;
     }
-    api->SetValue(&key, &value);
+    const HRESULT hr = api->SetValue(&key, &value);
     VariantClear(&value);
+    return hr;
 }
 
 struct NalUnit {
@@ -600,29 +601,63 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
         return;
     }
 
-    const ULONG bitrateBps = static_cast<ULONG>(cfg.bitrateKbps) * 1000u;
-    const ULONG bufferSize = std::max<ULONG>(65536u, bitrateBps / 4u);
+    const ULONG bitrateBps = static_cast<ULONG>(std::max(100, cfg.bitrateKbps)) * 1000u;
 
     // Low latency, no B-frames for screen sharing responsiveness.
-    setCodecValue(api, CODECAPI_AVLowLatencyMode, makeVariantBool(TRUE));
-    setCodecValue(api, CODECAPI_AVEncMPVDefaultBPictureCount, makeVariantUI4(0));
+    (void)setCodecValue(api, CODECAPI_AVLowLatencyMode, makeVariantBool(TRUE));
+    (void)setCodecValue(api, CODECAPI_AVEncMPVDefaultBPictureCount, makeVariantUI4(0));
     // Constrained Baseline (profile-level-id=42e01f) disables CABAC.
-    setCodecValue(api, CODECAPI_AVEncH264CABACEnable, makeVariantBool(FALSE));
+    (void)setCodecValue(api, CODECAPI_AVEncH264CABACEnable, makeVariantBool(FALSE));
 
-    // Strict CBR with a tight quarter-second VBV buffer: LowDelayVBR let Intel
-    // QSV emit 100-223 KB IDR keyframes that triggered PLI storms on Wi-Fi.
-    setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
-                  makeVariantUI4(eAVEncCommonRateControlMode_CBR));
-    setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
-    setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
-    setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(bufferSize));
-    MF_DEBUG("rate control: CBR bitrate=%lu buffer=%lu", bitrateBps, bufferSize);
+    if (cfg.rateControl == Config::RateControl::Cbr) {
+        const ULONG bufferSize = std::max<ULONG>(65536u, bitrateBps / 4u);
+        // Strict CBR with a tight quarter-second VBV buffer: LowDelayVBR let Intel
+        // QSV emit 100-223 KB IDR keyframes that triggered PLI storms on Wi-Fi.
+        (void)setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                            makeVariantUI4(eAVEncCommonRateControlMode_CBR));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(bufferSize));
+        MF_DEBUG("rate control: CBR bitrate=%lu buffer=%lu", bitrateBps, bufferSize);
+    } else {
+        const ULONG maxBitrateBps = static_cast<ULONG>(
+            std::min<uint64_t>(static_cast<uint64_t>(bitrateBps) * 3ull / 2ull, 60000000ull));
+        const ULONG bufferSize = std::max<ULONG>(131072u, bitrateBps / 2u);
+
+        HRESULT hrMode = setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                                       makeVariantUI4(eAVEncCommonRateControlMode_PeakConstrainedVBR));
+        const char* modeName = "PeakConstrainedVBR";
+        if (FAILED(hrMode)) {
+            hrMode = setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                                   makeVariantUI4(eAVEncCommonRateControlMode_LowDelayVBR));
+            modeName = "LowDelayVBR";
+        }
+        if (FAILED(hrMode)) {
+            hrMode = setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                                   makeVariantUI4(eAVEncCommonRateControlMode_CBR));
+            modeName = "CBR";
+        }
+        (void)setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(maxBitrateBps));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(bufferSize));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonQuality,
+                            makeVariantUI4(static_cast<ULONG>(std::clamp(cfg.quality, 1, 100))));
+        (void)setCodecValue(api, CODECAPI_AVEncCommonQualityVsSpeed, makeVariantUI4(70u));
+        if (cfg.maxQp > 0) {
+            (void)setCodecValue(api, CODECAPI_AVEncVideoMinQP, makeVariantUI4(12u));
+            (void)setCodecValue(api, CODECAPI_AVEncVideoMaxQP,
+                                makeVariantUI4(static_cast<ULONG>(std::clamp(cfg.maxQp, 12, 51))));
+        }
+        MF_DEBUG("rate control: %s(hr=0x%08lX) bitrate=%lu max=%lu buffer=%lu maxQp=%d quality=%d",
+                 modeName, static_cast<unsigned long>(hrMode), bitrateBps, maxBitrateBps,
+                 bufferSize, cfg.maxQp, cfg.quality);
+    }
 
     // Long GOP: periodic IDR bursts destabilize remote desktop sessions, so
     // keyframes come from connect, monitor switch, and PLI/kf recovery instead.
     const ULONG gopSize =
         std::max<ULONG>(600u, static_cast<ULONG>(std::max(1, m_fps)) * 10u);
-    setCodecValue(api, CODECAPI_AVEncMPVGOPSize, makeVariantUI4(gopSize));
+    (void)setCodecValue(api, CODECAPI_AVEncMPVGOPSize, makeVariantUI4(gopSize));
 }
 
 void MfEncoder::queryOutputInfo() {
@@ -631,7 +666,7 @@ void MfEncoder::queryOutputInfo() {
     if (SUCCEEDED(m_mft->GetOutputStreamInfo(0, &osi))) {
         m_mftProvidesSamples = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
         size_t capacity = std::max<size_t>(osi.cbSize, 1024);
-        capacity = std::max<size_t>(capacity, 512 * 1024);
+        capacity = std::max<size_t>(capacity, 1024 * 1024);
         if (capacity > m_outCapacity) {
             m_outCapacity = capacity;
         }
@@ -668,7 +703,7 @@ bool MfEncoder::ensureOutputSample(size_t minCapacity) {
     m_outSample.Reset();
     m_outBuffer.Reset();
     size_t capacity = std::max(m_outCapacity, minCapacity);
-    capacity = std::max<size_t>(capacity, 512 * 1024);
+    capacity = std::max<size_t>(capacity, 1024 * 1024);
     if (capacity > 64u * 1024u * 1024u) capacity = 64u * 1024u * 1024u; // sanity cap
     HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(capacity), &m_outBuffer);
     if (FAILED(hr)) return false;
