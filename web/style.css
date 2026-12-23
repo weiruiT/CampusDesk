@@ -145,6 +145,14 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   pointer-events: none;
   display: block;
 }
+#remoteVideo.viewport-transformed {
+  inset: auto;
+  left: 0;
+  top: 0;
+  object-fit: fill;
+  transform-origin: 0 0;
+  will-change: transform;
+}
 
 .placeholder {
   position: absolute;
@@ -330,6 +338,150 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   background: var(--warm-wash-strong);
   border-color: var(--warm-brand);
   color: var(--warm-text);
+}
+.hud-btn.view-active,
+#btnViewMode.active {
+  background: var(--blue-wash);
+  border-color: var(--blue-border);
+  color: var(--blue-deep);
+}
+
+/* ---------- Viewport zoom / pan mini-bar ---------- */
+
+.view-bar {
+  position: absolute;
+  right: calc(22px + var(--safe-right));
+  bottom: calc(14px + var(--safe-bottom));
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+  background: var(--surface-float);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-popover);
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  scrollbar-width: none;
+}
+.view-bar::-webkit-scrollbar { display: none; }
+
+.vb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.vb-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line-subtle);
+  flex: 0 0 auto;
+}
+
+.vb-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 4px 7px;
+  font-size: 11.5px;
+  font-family: var(--font-ui);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), color var(--ease);
+}
+.vb-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-subtle);
+  color: var(--ink-primary);
+}
+.vb-btn.vb-icon {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+.vb-btn.active {
+  background: var(--blue-wash);
+  border-color: var(--blue-border);
+  color: var(--blue-deep);
+  font-weight: 500;
+}
+
+.vb-zoom {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ink-primary);
+  min-width: 44px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* ---------- Viewport scrollbars ---------- */
+
+.view-scroll {
+  position: absolute;
+  z-index: 8;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: rgba(14, 17, 22, 0.28);
+  border-radius: 999px;
+  transition: background var(--ease);
+}
+.view-scroll:hover,
+.view-scroll.dragging {
+  background: rgba(14, 17, 22, 0.48);
+}
+.view-scroll-y {
+  top: calc(12px + var(--safe-top));
+  right: calc(4px + var(--safe-right));
+  bottom: calc(60px + var(--safe-bottom));
+  width: 10px;
+}
+.view-scroll-x {
+  left: calc(12px + var(--safe-left));
+  right: calc(20px + var(--safe-right));
+  bottom: calc(4px + var(--safe-bottom));
+  height: 10px;
+}
+.view-scroll-thumb {
+  position: absolute;
+  border-radius: 999px;
+  background: rgba(250, 249, 247, 0.52);
+  border: 1px solid rgba(24, 32, 42, 0.28);
+  transition: background var(--ease);
+}
+.view-scroll:hover .view-scroll-thumb,
+.view-scroll.dragging .view-scroll-thumb {
+  background: var(--warm-brand);
+  border-color: var(--warm-cta);
+}
+.view-scroll-y .view-scroll-thumb {
+  left: 1px;
+  right: 1px;
+  top: 0;
+  min-height: 28px;
+}
+.view-scroll-x .view-scroll-thumb {
+  top: 1px;
+  bottom: 1px;
+  left: 0;
+  min-width: 28px;
 }
 
 /* ---------- Clipboard banner ---------- */
@@ -1225,6 +1377,18 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
     max-height: 64vh;
   }
   .fp-drop { padding: 14px 12px; }
+  .view-bar {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    bottom: calc(14px + var(--safe-bottom));
+    max-width: calc(100vw - 16px);
+    z-index: 46;
+  }
+  #app:has(#kbDock:not(.hidden)) .view-bar {
+    bottom: calc(74px + var(--safe-bottom));
+  }
+  .vb-zoom { min-width: 38px; }
 }
 
 @media (max-height: 520px) {

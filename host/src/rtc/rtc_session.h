@@ -81,6 +81,7 @@ public:
     const std::string& clientId() const { return m_clientId; }
     bool isVideoOpen() const { return m_videoOpen.load(std::memory_order_relaxed); }
     bool isControlOpen() const { return m_controlOpen.load(std::memory_order_relaxed); }
+    bool isMouseOpen() const { return m_mouseOpen.load(std::memory_order_relaxed); }
     bool isClosed() const { return m_closed.load(std::memory_order_relaxed); }
     bool isFileOpen() const;
 
@@ -92,6 +93,8 @@ public:
     bool isCongested() const;
     // Sends an Annex-B access unit on the video track.
     bool sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k);
+    // Sends {"t":"cur","x":...,"y":...,"in":...} on the mouse-move channel.
+    bool sendCursorPos(double x, double y, bool inside);
     // Sends {"t":"clip","text":...} on the control channel.
     bool sendClipboard(const std::string& text);
     // Stores the screen/monitor metadata and sends {"t":"meta",...} when control is open.
@@ -132,6 +135,7 @@ private:
     std::vector<MonitorMeta> m_metaMonitors;
 
     std::atomic<bool> m_videoOpen{false};
+    std::atomic<bool> m_mouseOpen{false};
     std::atomic<bool> m_controlOpen{false};
     std::atomic<bool> m_fileOpen{false};
     std::atomic<bool> m_closed{false};

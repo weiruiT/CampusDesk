@@ -179,6 +179,7 @@ RtcSession::~RtcSession() {
     {
         std::lock_guard<std::mutex> lk(m_channelMutex);
         m_fileOpen.store(false, std::memory_order_relaxed);
+        m_mouseOpen.store(false, std::memory_order_relaxed);
         m_mouseChannel.reset();
         m_controlChannel.reset();
         m_fileChannel.reset();
@@ -258,6 +259,7 @@ bool RtcSession::start() {
             if (m_closing.load()) return;
             if (terminal) {
                 m_videoOpen.store(false);
+                m_mouseOpen.store(false, std::memory_order_relaxed);
                 m_controlOpen.store(false);
                 m_fileOpen.store(false);
                 const bool wasClosed = m_closed.exchange(true);
@@ -377,8 +379,14 @@ bool RtcSession::start() {
         auto mouseChannel = pc->createDataChannel("mouse-move", mouseInit);
         mouseChannel->onOpen([this]() {
             if (m_closing.load()) return;
+            m_mouseOpen.store(true, std::memory_order_relaxed);
         });
-        mouseChannel->onError([this](std::string) {});
+        mouseChannel->onClosed([this]() {
+            m_mouseOpen.store(false, std::memory_order_relaxed);
+        });
+        mouseChannel->onError([this](std::string) {
+            m_mouseOpen.store(false, std::memory_order_relaxed);
+        });
         mouseChannel->onMessage([this](rtc::message_variant data) {
             if (m_closing.load()) return;
             if (std::holds_alternative<std::string>(data)) {
@@ -570,6 +578,33 @@ bool RtcSession::sendControlJson(const std::string& payload) {
     if (!control || !control->isOpen()) return false;
     try {
         return control->send(payload);
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool RtcSession::sendCursorPos(double x, double y, bool inside) {
+    if (m_closing.load() || !isMouseOpen()) return false;
+    std::shared_ptr<rtc::DataChannel> ch;
+    {
+        std::lock_guard<std::mutex> lk(m_channelMutex);
+        ch = m_mouseChannel;
+    }
+    if (!ch || !ch->isOpen()) return false;
+    try {
+        if (ch->bufferedAmount() > 4096) return false;
+    } catch (...) {
+        return false;
+    }
+    x = std::round(std::clamp(x, 0.0, 1.0) * 10000.0) / 10000.0;
+    y = std::round(std::clamp(y, 0.0, 1.0) * 10000.0) / 10000.0;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "{\"t\":\"cur\",\"x\":%.4f,\"y\":%.4f,\"in\":%s}", x, y,
+                  inside ? "true" : "false");
+    try {
+        return ch->send(std::string(buf));
     } catch (const std::exception&) {
         return false;
     } catch (...) {
@@ -781,6 +816,7 @@ void RtcSession::close() {
         return;
     }
     m_videoOpen.store(false);
+    m_mouseOpen.store(false, std::memory_order_relaxed);
     m_controlOpen.store(false);
     m_fileOpen.store(false);
     m_closed.store(true);

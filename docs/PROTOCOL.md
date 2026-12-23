@@ -162,6 +162,11 @@ Created by Host with `ordered = false`, `maxRetransmits = 0`.
   `{"t":"mm","x":0.5123,"y":0.3456}`
 - Relative move (pixel delta, used by iPad trackpad mode):
   `{"t":"mr","dx":12,"dy":-8}`
+- Host cursor position telemetry (Host -> Client, unreliable, unordered):
+  `{"t":"cur","x":0.5123,"y":0.1842,"in":true}`
+  - `x`, `y`: cursor position normalized to the currently captured monitor's logical RECT (`[0.0, 1.0]`, rounded to 4 decimal places).
+  - `in`: boolean, `true` if the Windows cursor currently lies within the captured monitor's RECT, `false` otherwise.
+  - Throttled to `<= 30 Hz` and sent only on cursor movement (`>= 2 px`), monitor switch, `in` state change, or initial channel open. Host drops the frame when the channel has more than 4096 bytes buffered, so stale cursor telemetry is never queued.
 
 ### 3.3 DataChannel 2: `control` (Reliable, Ordered)
 Created by Host with `ordered = true`.

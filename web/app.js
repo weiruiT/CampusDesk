@@ -48,6 +48,21 @@ const els = {
   btnShortcutsToggle: $('btnShortcutsToggle'),
   btnDisconnect: $('btnDisconnect'),
 
+  btnViewMode: $('btnViewMode'),
+  viewBar: $('viewBar'),
+  btnViewTop: $('btnViewTop'),
+  btnViewMid: $('btnViewMid'),
+  btnViewBot: $('btnViewBot'),
+  btnViewZoomOut: $('btnViewZoomOut'),
+  viewZoomLabel: $('viewZoomLabel'),
+  btnViewZoomIn: $('btnViewZoomIn'),
+  btnViewFollow: $('btnViewFollow'),
+  btnViewFit: $('btnViewFit'),
+  viewScrollY: $('viewScrollY'),
+  viewScrollThumbY: $('viewScrollThumbY'),
+  viewScrollX: $('viewScrollX'),
+  viewScrollThumbX: $('viewScrollThumbX'),
+
   btnFiles: $('btnFiles'),
   filePanel: $('filePanel'),
   fileDirLabel: $('fileDirLabel'),
@@ -99,6 +114,7 @@ const DIRECT_MOVE_THRESHOLD = 10;
 const TOUCH_WHEEL_SCALE = 6.0;
 const WHEEL_DETENT = 120;
 const WHEEL_ACCUM_STEP = 60;
+const VIEW_PREF_PREFIX = 'campusdesk.viewMode.';
 
 const state = {
   ws: null,
@@ -127,6 +143,25 @@ const state = {
   liveKeyboard: false,
   keyboardLocked: false,
   remoteAltTabActive: false,
+
+  view: {
+    mode: 'fit', // 'fit' | 'native' | 'fill' | 'custom'
+    customScale: 1.0, // effective CSS px per remote video px when mode === 'custom'
+    panX: 0.5, // normalized [0, 1] current rendered pan
+    panY: 0.0, // normalized [0, 1] current rendered pan (default top=0 so portrait opens at top)
+    targetPanX: 0.5,
+    targetPanY: 0.0,
+    autoFollow: true, // auto-follow remote cursor when zoomed
+    manualPauseUntil: 0, // performance.now() timestamp pausing auto-follow after manual jump/drag
+    remoteCurX: 0.5, // last received Host cursor normalized X
+    remoteCurY: 0.0, // last received Host cursor normalized Y
+    remoteCurIn: false,
+    animRaf: 0,
+    edgePanRaf: 0,
+    edgeVelX: 0,
+    edgeVelY: 0,
+    portraitHintShown: false,
+  },
 
   rtt: null,
   fps: 0,
@@ -186,6 +221,10 @@ function round4(n) {
 
 function clamp01(n) {
   return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+
+function clamp(n, lo, hi) {
+  return n < lo ? lo : n > hi ? hi : n;
 }
 
 let toastTimer = null;
@@ -789,6 +828,9 @@ function closePeer() {
   touch.directPressed = false;
   touch.scrollAccumX = 0;
   touch.scrollAccumY = 0;
+  resetTouchPinch();
+  viewShortcutKeys.clear();
+  resetViewportEngine();
 }
 
 function endSession(reason, notifyServer = true) {
@@ -854,6 +896,7 @@ function setupDataChannel(channel) {
   const name = channel.label;
   if (name === 'mouse-move') {
     state.mouseDC = channel;
+    channel.onmessage = (ev) => handleMouseDcMessage(ev.data);
     channel.onclose = () => {
       if (state.mouseDC === channel) state.mouseDC = null;
     };
@@ -1126,6 +1169,7 @@ function handleMeta(msg) {
     }
   }
 
+  handleViewportVideoChange();
   updateHud();
 }
 
@@ -1341,6 +1385,7 @@ function onRemoteVideoResize() {
     state.media = { w: vw, h: vh };
   }
   updateHud();
+  handleViewportVideoChange();
 }
 
 function updateHud() {
@@ -1692,28 +1737,220 @@ async function collectStats() {
 }
 
 /* =========================================================================
- * Coordinate mapping (object-fit: contain aware)
+ * Viewport zoom / pan / cursor auto-follow engine
  * ========================================================================= */
 
-function getRenderedVideoRect() {
+const viewShortcutKeys = new Set();
+let lastViewVideoKey = '';
+
+function cancelPanAnimation() {
+  const view = state.view;
+  if (view.animRaf) {
+    cancelAnimationFrame(view.animRaf);
+    view.animRaf = 0;
+  }
+}
+
+function cancelEdgePan() {
+  const view = state.view;
+  view.edgeVelX = 0;
+  view.edgeVelY = 0;
+  if (view.edgePanRaf) {
+    cancelAnimationFrame(view.edgePanRaf);
+    view.edgePanRaf = 0;
+  }
+}
+
+function resetViewportEngine() {
+  const view = state.view;
+  cancelPanAnimation();
+  cancelEdgePan();
+  view.mode = 'fit';
+  view.customScale = 1.0;
+  view.panX = 0.5;
+  view.panY = 0.0;
+  view.targetPanX = 0.5;
+  view.targetPanY = 0.0;
+  view.manualPauseUntil = 0;
+  view.remoteCurIn = false;
+  view.remoteCurX = 0.5;
+  view.remoteCurY = 0.0;
+  lastViewVideoKey = '';
+  const video = els.remoteVideo;
+  if (video) {
+    video.classList.remove('viewport-transformed');
+    video.style.width = '';
+    video.style.height = '';
+    video.style.transform = '';
+  }
+  updateViewportUi(null);
+}
+
+function computeViewportMetrics() {
   const layerRect = els.inputLayer.getBoundingClientRect();
+  const cw = layerRect.width;
+  const ch = layerRect.height;
+  if (!cw || !ch) return null;
   let vw = els.remoteVideo.videoWidth || state.media.w || 0;
   let vh = els.remoteVideo.videoHeight || state.media.h || 0;
   if (!vw || !vh) {
     vw = 16;
     vh = 9;
   }
-  const cw = layerRect.width;
-  const ch = layerRect.height;
-  if (!cw || !ch) return null;
-  const scale = Math.min(cw / vw, ch / vh);
-  const rw = vw * scale;
-  const rh = vh * scale;
+  const fitScale = Math.min(cw / vw, ch / vh);
+  const view = state.view;
+  let effScale;
+  if (view.mode === 'native') {
+    const desiredNative = vw > 0 && cw > 0 && cw < vw && vh > vw ? cw / vw : 1.0;
+    effScale = desiredNative > fitScale * 1.08 ? desiredNative : fitScale * 1.35;
+  } else if (view.mode === 'fill') {
+    const widthScale = cw / vw;
+    effScale = Math.min(
+      Math.max(widthScale, fitScale * 1.65),
+      Math.max(fitScale * 3.2, 2.5)
+    );
+  } else if (view.mode === 'custom') {
+    effScale = clamp(view.customScale, fitScale, Math.max(fitScale * 3.5, 2.8));
+  } else {
+    effScale = fitScale;
+  }
+  const rw = vw * effScale;
+  const rh = vh * effScale;
+  const overflowX = Math.max(0, rw - cw);
+  const overflowY = Math.max(0, rh - ch);
+  const isZoomed = overflowX > 2 || overflowY > 2 || effScale > fitScale * 1.02;
+  const panX = clamp01(view.panX);
+  const panY = clamp01(view.panY);
+  const tx = overflowX > 0 ? -panX * overflowX : (cw - rw) / 2;
+  const ty = overflowY > 0 ? -panY * overflowY : (ch - rh) / 2;
   return {
-    left: layerRect.left + (cw - rw) / 2,
-    top: layerRect.top + (ch - rh) / 2,
+    layerRect,
+    cw,
+    ch,
+    vw,
+    vh,
+    fitScale,
+    effScale,
+    rw,
+    rh,
+    overflowX,
+    overflowY,
+    isZoomed,
+    panX,
+    panY,
+    tx,
+    ty,
+    left: layerRect.left + tx,
+    top: layerRect.top + ty,
     width: rw,
     height: rh,
+  };
+}
+
+function applyViewportTransform(metrics) {
+  const m = metrics || computeViewportMetrics();
+  const video = els.remoteVideo;
+  if (!video) return m;
+  if (!m) {
+    video.classList.remove('viewport-transformed');
+    video.style.width = '';
+    video.style.height = '';
+    video.style.transform = '';
+    updateViewportUi(null);
+    return null;
+  }
+  if (!m.isZoomed) {
+    video.classList.remove('viewport-transformed');
+    video.style.width = '';
+    video.style.height = '';
+    video.style.transform = '';
+  } else {
+    video.classList.add('viewport-transformed');
+    video.style.width = m.rw.toFixed(2) + 'px';
+    video.style.height = m.rh.toFixed(2) + 'px';
+    video.style.transform =
+      'translate3d(' + m.tx.toFixed(2) + 'px, ' + m.ty.toFixed(2) + 'px, 0)';
+  }
+  updateViewportUi(m);
+  return m;
+}
+
+function updateViewportUi(metrics) {
+  const view = state.view;
+  const m = metrics || null;
+  const mode = view.mode;
+  const zoomed = !!(m && m.isZoomed);
+
+  if (els.btnViewMode) {
+    let text = 'View: Fit';
+    if (mode === 'native') text = 'View: 1:1';
+    else if (mode === 'fill') text = 'View: Fill';
+    else if (mode === 'custom') {
+      const pct = m && m.fitScale > 0 ? Math.round((m.effScale / m.fitScale) * 100) : 100;
+      text = 'View: ' + pct + '%';
+    }
+    els.btnViewMode.textContent = text;
+    els.btnViewMode.classList.toggle('active', zoomed);
+  }
+
+  if (els.viewBar) {
+    els.viewBar.classList.toggle('hidden', !state.inSession || !zoomed);
+  }
+
+  if (els.viewZoomLabel) {
+    let label = '100%';
+    if (mode === 'native') label = '1:1';
+    else if (mode === 'fill') label = 'Fill';
+    else if (m && m.fitScale > 0) {
+      label = Math.round((m.effScale / m.fitScale) * 100) + '%';
+    }
+    els.viewZoomLabel.textContent = label;
+  }
+
+  if (els.btnViewFollow) {
+    els.btnViewFollow.classList.toggle('active', !!view.autoFollow);
+  }
+
+  const overflowY = m ? m.overflowY : 0;
+  const overflowX = m ? m.overflowX : 0;
+  const panX = m ? m.panX : clamp01(view.panX);
+  const panY = m ? m.panY : clamp01(view.panY);
+  const topActive = overflowY > 2 && panY < 0.2;
+  const botActive = overflowY > 2 && panY > 0.8;
+  const midActive = overflowY > 2 && !topActive && !botActive;
+  if (els.btnViewTop) els.btnViewTop.classList.toggle('active', topActive);
+  if (els.btnViewMid) els.btnViewMid.classList.toggle('active', midActive);
+  if (els.btnViewBot) els.btnViewBot.classList.toggle('active', botActive);
+
+  const showY = !!(state.inSession && m && overflowY > 2);
+  if (els.viewScrollY) {
+    els.viewScrollY.classList.toggle('hidden', !showY);
+    if (showY && els.viewScrollThumbY) {
+      const ratio = clamp(m.ch / m.rh, 0.08, 1);
+      els.viewScrollThumbY.style.height = (ratio * 100).toFixed(2) + '%';
+      els.viewScrollThumbY.style.top = (panY * (1 - ratio) * 100).toFixed(2) + '%';
+    }
+  }
+
+  const showX = !!(state.inSession && m && overflowX > 2);
+  if (els.viewScrollX) {
+    els.viewScrollX.classList.toggle('hidden', !showX);
+    if (showX && els.viewScrollThumbX) {
+      const ratio = clamp(m.cw / m.rw, 0.08, 1);
+      els.viewScrollThumbX.style.width = (ratio * 100).toFixed(2) + '%';
+      els.viewScrollThumbX.style.left = (panX * (1 - ratio) * 100).toFixed(2) + '%';
+    }
+  }
+}
+
+function getRenderedVideoRect() {
+  const m = computeViewportMetrics();
+  if (!m) return null;
+  return {
+    left: m.left,
+    top: m.top,
+    width: m.width,
+    height: m.height,
   };
 }
 
@@ -1725,6 +1962,677 @@ function clientToNormalized(clientX, clientY) {
     y: clamp01((clientY - rect.top) / rect.height),
   };
 }
+
+function startPanAnimation() {
+  const view = state.view;
+  if (view.animRaf) return;
+  const step = () => {
+    view.animRaf = 0;
+    if (!state.inSession) return;
+    const dx = view.targetPanX - view.panX;
+    const dy = view.targetPanY - view.panY;
+    if (Math.abs(dx) < 0.0008 && Math.abs(dy) < 0.0008) {
+      view.panX = clamp01(view.targetPanX);
+      view.panY = clamp01(view.targetPanY);
+      applyViewportTransform();
+      return;
+    }
+    view.panX = clamp01(view.panX + dx * 0.22);
+    view.panY = clamp01(view.panY + dy * 0.22);
+    applyViewportTransform();
+    if (state.inSession) {
+      view.animRaf = requestAnimationFrame(step);
+    }
+  };
+  view.animRaf = requestAnimationFrame(step);
+}
+
+function handleMouseDcMessage(data) {
+  if (typeof data !== 'string') return;
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch (err) {
+    return;
+  }
+  if (!msg || msg.t !== 'cur') return;
+  if (typeof msg.x !== 'number' || typeof msg.y !== 'number') return;
+  if (!Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return;
+  handleRemoteCursor(clamp01(msg.x), clamp01(msg.y), msg.in !== false);
+}
+
+function handleRemoteCursor(nx, ny, inside) {
+  const view = state.view;
+  view.remoteCurX = nx;
+  view.remoteCurY = ny;
+  view.remoteCurIn = inside;
+  if (!inside || !view.autoFollow) return;
+  if (performance.now() < view.manualPauseUntil) return;
+  const m = computeViewportMetrics();
+  if (!m || (!(m.overflowX > 2) && !(m.overflowY > 2))) return;
+  let changed = false;
+
+  if (m.overflowY > 2) {
+    const targetTy = -clamp01(view.targetPanY) * m.overflowY;
+    const curScreenY = targetTy + ny * m.rh;
+    const marginY = Math.min(m.ch * 0.18, 140);
+    let newTy = null;
+    if (curScreenY < marginY) {
+      newTy = clamp(marginY - ny * m.rh, -m.overflowY, 0);
+    } else if (curScreenY > m.ch - marginY) {
+      newTy = clamp(m.ch - marginY - ny * m.rh, -m.overflowY, 0);
+    }
+    if (newTy != null) {
+      const nextPanY = clamp01(-newTy / m.overflowY);
+      if (Math.abs(nextPanY - view.targetPanY) > 0.0001) {
+        view.targetPanY = nextPanY;
+        changed = true;
+      }
+    }
+  }
+
+  if (m.overflowX > 2) {
+    const targetTx = -clamp01(view.targetPanX) * m.overflowX;
+    const curScreenX = targetTx + nx * m.rw;
+    const marginX = Math.min(m.cw * 0.15, 140);
+    let newTx = null;
+    if (curScreenX < marginX) {
+      newTx = clamp(marginX - nx * m.rw, -m.overflowX, 0);
+    } else if (curScreenX > m.cw - marginX) {
+      newTx = clamp(m.cw - marginX - nx * m.rw, -m.overflowX, 0);
+    }
+    if (newTx != null) {
+      const nextPanX = clamp01(-newTx / m.overflowX);
+      if (Math.abs(nextPanX - view.targetPanX) > 0.0001) {
+        view.targetPanX = nextPanX;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) startPanAnimation();
+}
+
+function updateEdgePanFromPointer(clientX, clientY) {
+  const view = state.view;
+  const m = computeViewportMetrics();
+  if (
+    !state.inSession ||
+    state.touchMode !== 'direct' ||
+    !m ||
+    !m.isZoomed ||
+    !view.autoFollow ||
+    performance.now() < view.manualPauseUntil
+  ) {
+    view.edgeVelX = 0;
+    view.edgeVelY = 0;
+    return;
+  }
+  const lr = m.layerRect;
+  const x = clientX - lr.left;
+  const y = clientY - lr.top;
+  if (x < 0 || y < 0 || x > m.cw || y > m.ch) {
+    view.edgeVelX = 0;
+    view.edgeVelY = 0;
+    return;
+  }
+  let vx = 0;
+  let vy = 0;
+  const edgeY = m.ch * 0.07;
+  if (m.overflowY > 2 && edgeY > 0) {
+    if (y < edgeY) {
+      vy = -clamp((edgeY - y) / edgeY, 0, 1) * 550;
+    } else if (y > m.ch - edgeY) {
+      vy = clamp((y - (m.ch - edgeY)) / edgeY, 0, 1) * 550;
+    }
+  }
+  const edgeX = m.cw * 0.06;
+  if (m.overflowX > 2 && edgeX > 0) {
+    if (x < edgeX) {
+      vx = -clamp((edgeX - x) / edgeX, 0, 1) * 550;
+    } else if (x > m.cw - edgeX) {
+      vx = clamp((x - (m.cw - edgeX)) / edgeX, 0, 1) * 550;
+    }
+  }
+  view.edgeVelX = vx;
+  view.edgeVelY = vy;
+  if (vx || vy) startEdgePan();
+}
+
+function startEdgePan() {
+  const view = state.view;
+  if (view.edgePanRaf) return;
+  let lastTs = 0;
+  const step = (ts) => {
+    view.edgePanRaf = 0;
+    if (!state.inSession || (!view.edgeVelX && !view.edgeVelY)) return;
+    const m = computeViewportMetrics();
+    if (!m || !m.isZoomed) {
+      view.edgeVelX = 0;
+      view.edgeVelY = 0;
+      return;
+    }
+    const now = typeof ts === 'number' ? ts : performance.now();
+    const dt = lastTs ? Math.min(0.05, (now - lastTs) / 1000) : 0.016;
+    lastTs = now;
+    let changed = false;
+    if (view.edgeVelY && m.overflowY > 2) {
+      const next = clamp01(view.panY + (view.edgeVelY * dt) / m.overflowY);
+      if (Math.abs(next - view.panY) > 0.00001) {
+        view.panY = next;
+        view.targetPanY = next;
+        changed = true;
+      }
+    }
+    if (view.edgeVelX && m.overflowX > 2) {
+      const next = clamp01(view.panX + (view.edgeVelX * dt) / m.overflowX);
+      if (Math.abs(next - view.panX) > 0.00001) {
+        view.panX = next;
+        view.targetPanX = next;
+        changed = true;
+      }
+    }
+    if (changed) applyViewportTransform(m);
+    if (!state.inSession || (!view.edgeVelX && !view.edgeVelY)) return;
+    view.edgePanRaf = requestAnimationFrame(step);
+  };
+  view.edgePanRaf = requestAnimationFrame(step);
+}
+
+function loadViewModePref(isPortrait) {
+  try {
+    const raw = localStorage.getItem(
+      VIEW_PREF_PREFIX + (isPortrait ? 'portrait' : 'landscape')
+    );
+    if (raw === 'fit' || raw === 'native' || raw === 'fill') return raw;
+  } catch (err) {
+    /* storage unavailable */
+  }
+  return null;
+}
+
+function saveViewModePref(mode, isPortrait) {
+  if (mode !== 'fit' && mode !== 'native' && mode !== 'fill') return;
+  try {
+    localStorage.setItem(
+      VIEW_PREF_PREFIX + (isPortrait ? 'portrait' : 'landscape'),
+      mode
+    );
+  } catch (err) {
+    /* storage unavailable */
+  }
+}
+
+function isPortraitVideo() {
+  const vw = els.remoteVideo.videoWidth || state.media.w || 0;
+  const vh = els.remoteVideo.videoHeight || state.media.h || 0;
+  return vw > 0 && vh > vw;
+}
+
+function viewModeToastText() {
+  const m = computeViewportMetrics();
+  const mode = state.view.mode;
+  if (mode === 'fit') return 'View: Fit';
+  if (mode === 'native') return 'View: 1:1';
+  if (mode === 'fill') return 'View: Fill';
+  if (m && m.fitScale > 0) {
+    return 'View: ' + Math.round((m.effScale / m.fitScale) * 100) + '%';
+  }
+  return 'View: Zoom';
+}
+
+function setViewMode(mode, opts = {}) {
+  if (mode !== 'fit' && mode !== 'native' && mode !== 'fill' && mode !== 'custom') {
+    return;
+  }
+  const view = state.view;
+  cancelPanAnimation();
+  cancelEdgePan();
+  view.mode = mode;
+  view.panX = 0.5;
+  view.panY = 0;
+  view.targetPanX = 0.5;
+  view.targetPanY = 0;
+  view.manualPauseUntil = 0;
+  if (mode !== 'custom' && opts.persist !== false) {
+    saveViewModePref(mode, isPortraitVideo());
+  }
+  applyViewportTransform();
+  if (mode !== 'fit' && view.remoteCurIn) {
+    handleRemoteCursor(view.remoteCurX, view.remoteCurY, true);
+  }
+  if (opts.toast) showToast(viewModeToastText(), '', 1500);
+}
+
+function cycleViewMode() {
+  const cur = state.view.mode;
+  let next;
+  if (cur === 'fit') next = 'native';
+  else if (cur === 'native') next = 'fill';
+  else next = 'fit';
+  setViewMode(next, { toast: true, persist: true });
+}
+
+function jumpViewPanY(panY) {
+  const view = state.view;
+  const m = computeViewportMetrics();
+  if (!m || !m.isZoomed) return;
+  cancelPanAnimation();
+  cancelEdgePan();
+  view.manualPauseUntil = performance.now() + 1800;
+  view.targetPanY = clamp01(panY);
+  if (Math.abs(view.panY - view.targetPanY) < 0.0008) {
+    view.panY = view.targetPanY;
+    applyViewportTransform();
+    return;
+  }
+  startPanAnimation();
+}
+
+function panViewYByViewportFraction(frac) {
+  const view = state.view;
+  const m = computeViewportMetrics();
+  if (!m || m.overflowY <= 2) return;
+  cancelPanAnimation();
+  cancelEdgePan();
+  const delta = (m.ch * frac) / m.overflowY;
+  view.targetPanX = clamp01(view.panX);
+  view.targetPanY = clamp01(view.panY + delta);
+  view.manualPauseUntil = performance.now() + 1500;
+  startPanAnimation();
+}
+
+function panViewByPixels(dx, dy) {
+  const view = state.view;
+  const m = computeViewportMetrics();
+  if (!m || !m.isZoomed) return false;
+  cancelPanAnimation();
+  cancelEdgePan();
+  if (m.overflowX > 0 && dx) {
+    const next = clamp01(view.panX + dx / m.overflowX);
+    view.panX = next;
+    view.targetPanX = next;
+  }
+  if (m.overflowY > 0 && dy) {
+    const next = clamp01(view.panY + dy / m.overflowY);
+    view.panY = next;
+    view.targetPanY = next;
+  }
+  view.manualPauseUntil = performance.now() + 1800;
+  applyViewportTransform();
+  return true;
+}
+
+function zoomViewByFactor(factor, anchorClientX, anchorClientY) {
+  if (!Number.isFinite(factor) || factor <= 0) return false;
+  const view = state.view;
+  const before = computeViewportMetrics();
+  if (!before || !before.cw || !before.ch) return false;
+  const oldEff = before.effScale;
+  const fitScale = before.fitScale;
+  if (!fitScale || !oldEff) return false;
+  const maxScale = Math.max(fitScale * 3.5, 2.8);
+  const nextScale = clamp(oldEff * factor, fitScale, maxScale);
+  if (Math.abs(nextScale - oldEff) < Math.max(0.0005, oldEff * 0.0005)) {
+    return false;
+  }
+
+  let ax = 0.5;
+  let ay = 0.5;
+  if (
+    typeof anchorClientX === 'number' &&
+    typeof anchorClientY === 'number' &&
+    Number.isFinite(anchorClientX) &&
+    Number.isFinite(anchorClientY)
+  ) {
+    ax = clamp01((anchorClientX - before.layerRect.left) / before.cw);
+    ay = clamp01((anchorClientY - before.layerRect.top) / before.ch);
+  }
+  const localAnchorX = before.tx + ax * before.width;
+  const localAnchorY = before.ty + ay * before.height;
+
+  cancelPanAnimation();
+  cancelEdgePan();
+  view.manualPauseUntil = performance.now() + 1800;
+
+  if (nextScale <= fitScale * 1.03) {
+    view.mode = 'fit';
+    view.panX = 0.5;
+    view.panY = 0;
+    view.targetPanX = 0.5;
+    view.targetPanY = 0;
+    applyViewportTransform();
+    return true;
+  }
+
+  const rw = before.vw * nextScale;
+  const rh = before.vh * nextScale;
+  const overflowX = Math.max(0, rw - before.cw);
+  const overflowY = Math.max(0, rh - before.ch);
+  const txNew = localAnchorX - ax * rw;
+  const tyNew = localAnchorY - ay * rh;
+  let panX = 0.5;
+  let panY = 0.5;
+  if (overflowX > 0) panX = clamp01(-txNew / overflowX);
+  if (overflowY > 0) panY = clamp01(-tyNew / overflowY);
+
+  view.mode = 'custom';
+  view.customScale = nextScale;
+  view.panX = panX;
+  view.panY = panY;
+  view.targetPanX = panX;
+  view.targetPanY = panY;
+  applyViewportTransform();
+  return true;
+}
+
+function handleViewShortcutKey(code) {
+  if (code === 'Equal' || code === 'NumpadAdd') {
+    zoomViewByFactor(1.2);
+    return true;
+  }
+  if (code === 'Minus' || code === 'NumpadSubtract') {
+    zoomViewByFactor(1 / 1.2);
+    return true;
+  }
+  if (code === 'Digit0' || code === 'Numpad0') {
+    setViewMode('fit', { toast: true });
+    return true;
+  }
+  if (code === 'Digit1' || code === 'Numpad1') {
+    jumpViewPanY(0);
+    return true;
+  }
+  if (code === 'Digit2' || code === 'Numpad2') {
+    jumpViewPanY(0.5);
+    return true;
+  }
+  if (code === 'Digit3' || code === 'Numpad3') {
+    jumpViewPanY(1);
+    return true;
+  }
+  if (code === 'ArrowUp') {
+    panViewYByViewportFraction(-0.3);
+    return true;
+  }
+  if (code === 'ArrowDown') {
+    panViewYByViewportFraction(0.3);
+    return true;
+  }
+  return false;
+}
+
+function handleViewportVideoChange() {
+  if (!state.inSession) {
+    applyViewportTransform();
+    return;
+  }
+  const vw = els.remoteVideo.videoWidth || state.media.w || 0;
+  const vh = els.remoteVideo.videoHeight || state.media.h || 0;
+  if (!vw || !vh) {
+    applyViewportTransform();
+    return;
+  }
+  const orient = vh > vw ? 'portrait' : 'landscape';
+  const key = vw + 'x' + vh;
+  const changed = key !== lastViewVideoKey;
+  if (!changed) {
+    applyViewportTransform();
+    return;
+  }
+  lastViewVideoKey = key;
+  const view = state.view;
+  cancelPanAnimation();
+  cancelEdgePan();
+  const saved = loadViewModePref(orient === 'portrait');
+  if (saved) {
+    view.mode = saved;
+  } else if (view.mode === 'custom') {
+    view.mode = 'fit';
+  }
+  view.panX = 0.5;
+  view.panY = 0;
+  view.targetPanX = 0.5;
+  view.targetPanY = 0;
+  const m = applyViewportTransform();
+  if (
+    m &&
+    vh > vw &&
+    m.cw > m.ch &&
+    view.mode === 'fit' &&
+    !view.portraitHintShown
+  ) {
+    view.portraitHintShown = true;
+    showToast(
+      'Portrait screen detected — click "View: Fit" or Ctrl+Alt+Wheel to zoom',
+      '',
+      4200
+    );
+  }
+}
+
+function isViewUiTarget(target) {
+  if (!target || typeof target !== 'object') return false;
+  if (typeof target.closest === 'function') {
+    try {
+      if (target.closest('#viewBar, #viewScrollY, #viewScrollX')) return true;
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  for (const el of [els.viewBar, els.viewScrollY, els.viewScrollX]) {
+    if (!el) continue;
+    if (target === el) return true;
+    try {
+      if (typeof el.contains === 'function' && el.contains(target)) return true;
+    } catch (err) {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
+function applyScrollbarPan(clientX, clientY, drag, axis) {
+  const trackPos =
+    axis === 'y' ? clientY - drag.trackRect.top : clientX - drag.trackRect.left;
+  const thumbPos = clamp(trackPos - drag.grab, 0, drag.maxTravel);
+  const pan = clamp01(thumbPos / drag.maxTravel);
+  const view = state.view;
+  cancelPanAnimation();
+  cancelEdgePan();
+  if (axis === 'y') {
+    view.panY = pan;
+    view.targetPanY = pan;
+  } else {
+    view.panX = pan;
+    view.targetPanX = pan;
+  }
+  view.manualPauseUntil = performance.now() + 1800;
+  applyViewportTransform();
+}
+
+function wireScrollbarDrag(track, axis) {
+  if (!track) return;
+  let drag = null;
+  track.addEventListener('pointerdown', (e) => {
+    if (!state.inSession) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const m = computeViewportMetrics();
+    if (!m) return;
+    const overflow = axis === 'y' ? m.overflowY : m.overflowX;
+    if (overflow <= 2) return;
+    const trackRect = track.getBoundingClientRect();
+    const trackLen = axis === 'y' ? trackRect.height : trackRect.width;
+    if (!trackLen) return;
+    const ratio =
+      axis === 'y' ? clamp(m.ch / m.rh, 0.08, 1) : clamp(m.cw / m.rw, 0.08, 1);
+    const thumbLen = ratio * trackLen;
+    const maxTravel = Math.max(1, trackLen - thumbLen);
+    const pos =
+      axis === 'y' ? e.clientY - trackRect.top : e.clientX - trackRect.left;
+    const thumb = axis === 'y' ? els.viewScrollThumbY : els.viewScrollThumbX;
+    const onThumb = !!(thumb && (e.target === thumb || thumb.contains(e.target)));
+    const panNow =
+      axis === 'y' ? clamp01(state.view.panY) : clamp01(state.view.panX);
+    const grab = onThumb ? pos - panNow * maxTravel : thumbLen / 2;
+    drag = {
+      pointerId: e.pointerId,
+      trackRect,
+      trackLen,
+      thumbLen,
+      maxTravel,
+      grab,
+    };
+    try {
+      track.setPointerCapture(e.pointerId);
+    } catch (err) {
+      /* ignore */
+    }
+    track.classList.add('dragging');
+    applyScrollbarPan(e.clientX, e.clientY, drag, axis);
+  });
+  track.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    applyScrollbarPan(e.clientX, e.clientY, drag, axis);
+  });
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    try {
+      track.releasePointerCapture(e.pointerId);
+    } catch (err) {
+      /* ignore */
+    }
+    drag = null;
+    track.classList.remove('dragging');
+    e.stopPropagation();
+  };
+  track.addEventListener('pointerup', endDrag);
+  track.addEventListener('pointercancel', endDrag);
+}
+
+function wireViewportControls() {
+  if (els.btnViewMode) {
+    els.btnViewMode.addEventListener('click', () => {
+      cycleViewMode();
+      if (state.liveKeyboard) keepLiveKeyboardFocus();
+      else els.btnViewMode.blur();
+    });
+  }
+  if (els.viewBar) {
+    els.viewBar.addEventListener('pointerdown', (e) => e.stopPropagation());
+    els.viewBar.addEventListener('wheel', (e) => e.preventDefault(), {
+      passive: false,
+    });
+  }
+  const bindBlur = (btn, handler) => {
+    if (!btn) return;
+    btn.addEventListener('click', () => {
+      handler();
+      if (state.liveKeyboard) keepLiveKeyboardFocus();
+      else btn.blur();
+    });
+  };
+  bindBlur(els.btnViewTop, () => jumpViewPanY(0));
+  bindBlur(els.btnViewMid, () => jumpViewPanY(0.5));
+  bindBlur(els.btnViewBot, () => jumpViewPanY(1));
+  bindBlur(els.btnViewZoomIn, () => zoomViewByFactor(1.2));
+  bindBlur(els.btnViewZoomOut, () => zoomViewByFactor(1 / 1.2));
+  bindBlur(els.btnViewFollow, () => {
+    const view = state.view;
+    view.autoFollow = !view.autoFollow;
+    if (view.autoFollow) {
+      view.manualPauseUntil = 0;
+      handleRemoteCursor(view.remoteCurX, view.remoteCurY, view.remoteCurIn);
+    } else {
+      cancelEdgePan();
+    }
+    applyViewportTransform();
+    showToast('Auto-follow cursor: ' + (view.autoFollow ? 'ON' : 'OFF'), '', 1500);
+  });
+  bindBlur(els.btnViewFit, () => setViewMode('fit', { toast: true }));
+
+  wireScrollbarDrag(els.viewScrollY, 'y');
+  wireScrollbarDrag(els.viewScrollX, 'x');
+}
+
+window.__campusDeskView = {
+  getState() {
+    const view = state.view;
+    const m = computeViewportMetrics();
+    return {
+      inSession: state.inSession,
+      mode: view.mode,
+      view: {
+        mode: view.mode,
+        customScale: view.customScale,
+        panX: view.panX,
+        panY: view.panY,
+        targetPanX: view.targetPanX,
+        targetPanY: view.targetPanY,
+        autoFollow: view.autoFollow,
+        manualPauseUntil: view.manualPauseUntil,
+        remoteCurX: view.remoteCurX,
+        remoteCurY: view.remoteCurY,
+        remoteCurIn: view.remoteCurIn,
+        portraitHintShown: view.portraitHintShown,
+      },
+      metrics: m
+        ? {
+            cw: m.cw,
+            ch: m.ch,
+            vw: m.vw,
+            vh: m.vh,
+            fitScale: m.fitScale,
+            effScale: m.effScale,
+            rw: m.rw,
+            rh: m.rh,
+            overflowX: m.overflowX,
+            overflowY: m.overflowY,
+            isZoomed: m.isZoomed,
+            tx: m.tx,
+            ty: m.ty,
+          }
+        : null,
+      rect: getRenderedVideoRect(),
+    };
+  },
+  setMode(mode) {
+    setViewMode(mode, { persist: false });
+    return state.view.mode;
+  },
+  setPan(panX, panY, animate) {
+    const view = state.view;
+    cancelPanAnimation();
+    cancelEdgePan();
+    const nx = Number(panX);
+    const ny = Number(panY);
+    view.targetPanX = Number.isFinite(nx) ? clamp01(nx) : view.targetPanX;
+    view.targetPanY = Number.isFinite(ny) ? clamp01(ny) : view.targetPanY;
+    if (animate) {
+      startPanAnimation();
+    } else {
+      view.panX = view.targetPanX;
+      view.panY = view.targetPanY;
+      applyViewportTransform();
+    }
+    return { panX: view.panX, panY: view.panY };
+  },
+  handleCursorMsg(nx, ny, inside) {
+    const x = Number(nx);
+    const y = Number(ny);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    handleRemoteCursor(clamp01(x), clamp01(y), inside !== false);
+    return true;
+  },
+  resetManualPause() {
+    state.view.manualPauseUntil = 0;
+  },
+  clientToNormalized,
+  getRenderedVideoRect,
+};
 
 /* =========================================================================
  * Mouse / wheel keyboard handling (Windows laptop browser)
@@ -1749,6 +2657,23 @@ function normalizeWheelDelta(delta, deltaMode) {
 function onWheel(e) {
   if (!state.inSession) return;
   if (isFilePanelTarget(e.target)) return;
+  if (isViewUiTarget(e.target)) return;
+  if (e.ctrlKey && e.altKey) {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    zoomViewByFactor(factor, e.clientX, e.clientY);
+    return;
+  }
+  if (e.altKey && e.shiftKey) {
+    const m = computeViewportMetrics();
+    if (m && m.isZoomed) {
+      e.preventDefault();
+      const pDx = normalizeWheelDelta(e.deltaX || 0, e.deltaMode);
+      const pDy = normalizeWheelDelta(e.deltaY || 0, e.deltaMode);
+      panViewByPixels(pDx, pDy);
+      return;
+    }
+  }
   e.preventDefault();
   const rawDx = normalizeWheelDelta(e.deltaX || 0, e.deltaMode);
   const rawDy = normalizeWheelDelta(e.deltaY || 0, e.deltaMode);
@@ -1782,6 +2707,7 @@ function onWheel(e) {
 
 function onPointerDown(e) {
   if (!state.inSession) return;
+  if (isViewUiTarget(e.target)) return;
   if (focusClipSyncPending) {
     focusClipSyncPending = false;
     tryAutoReadLocalClipboard(true);
@@ -1821,6 +2747,7 @@ function onPointerMove(e) {
   }
   const { x, y } = clientToNormalized(e.clientX, e.clientY);
   queueAbsMove(x, y);
+  updateEdgePanFromPointer(e.clientX, e.clientY);
 }
 
 function onPointerUp(e) {
@@ -1946,6 +2873,7 @@ function onKeyDown(e) {
   if (code === 'ControlLeft' || code === 'ControlRight') state.ctrlHeldPhysical = true;
   if (e.target === els.pasteCatcher) return;
   if (isFilePanelTarget(e.target)) return;
+  if (isViewUiTarget(e.target)) return;
   if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
     els.remoteVideo.play().catch(() => {});
   }
@@ -1958,6 +2886,14 @@ function onKeyDown(e) {
     state.remoteAltTabActive = true;
     sendControl({ t: 'kb', code: 'Tab', vk: 9, d: 1 });
     return;
+  }
+  if (e.ctrlKey && e.altKey && !e.metaKey) {
+    if (handleViewShortcutKey(code)) {
+      if (code) viewShortcutKeys.add(code);
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
   }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && code === 'KeyV') {
     if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
@@ -1999,9 +2935,16 @@ function onKeyUp(e) {
     return;
   }
   if (isFilePanelTarget(e.target)) return;
+  if (isViewUiTarget(e.target)) return;
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;
+  if (code && viewShortcutKeys.has(code)) {
+    viewShortcutKeys.delete(code);
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   if (code === 'Backquote' && state.remoteAltTabActive) {
     e.preventDefault();
     e.stopPropagation();
@@ -2040,6 +2983,10 @@ const touch = {
   directPending: false,
   directPressed: false,
   directTimer: null,
+  pinchStartDist: 0,
+  pinchPrevDist: 0,
+  pinchStartCentroid: null,
+  twoFingerLocked: null,
 };
 
 function twoFingerCentroid() {
@@ -2050,6 +2997,23 @@ function twoFingerCentroid() {
   }
   if (pts.length < 2) return null;
   return { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+}
+
+function twoFingerDist() {
+  const pts = [];
+  for (const p of touch.pointers.values()) {
+    pts.push(p);
+    if (pts.length === 2) break;
+  }
+  if (pts.length < 2) return 0;
+  return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+}
+
+function resetTouchPinch() {
+  touch.pinchStartDist = 0;
+  touch.pinchPrevDist = 0;
+  touch.pinchStartCentroid = null;
+  touch.twoFingerLocked = null;
 }
 
 function cancelDragTimer() {
@@ -2124,6 +3088,12 @@ function handleTouchDown(e) {
     touch.pendingDrag = false;
     cancelDragTimer();
     touch.centroid = twoFingerCentroid();
+    touch.pinchStartDist = twoFingerDist();
+    touch.pinchPrevDist = touch.pinchStartDist;
+    touch.pinchStartCentroid = touch.centroid
+      ? { x: touch.centroid.x, y: touch.centroid.y }
+      : null;
+    touch.twoFingerLocked = null;
     if (touch.centroid) {
       const { x, y } = clientToNormalized(touch.centroid.x, touch.centroid.y);
       queueAbsMove(x, y);
@@ -2199,6 +3169,55 @@ function handleTouchMove(e) {
 
   if (touch.mode === 'scroll') {
     const c = twoFingerCentroid();
+    if (!c) {
+      touch.centroid = null;
+      return;
+    }
+    if (!touch.twoFingerLocked && touch.pinchStartCentroid) {
+      const dist = twoFingerDist();
+      const distDelta = Math.abs(dist - touch.pinchStartDist);
+      const cTravel = Math.hypot(
+        c.x - touch.pinchStartCentroid.x,
+        c.y - touch.pinchStartCentroid.y
+      );
+      if (touch.pinchStartDist > 0 && distDelta > 24) {
+        touch.twoFingerLocked = 'pinch';
+        touch.scrollAccumX = 0;
+        touch.scrollAccumY = 0;
+      } else if (cTravel > 14 && distDelta <= 18) {
+        touch.twoFingerLocked = 'scroll';
+      }
+    }
+    if (touch.twoFingerLocked === 'pinch') {
+      const prevC = touch.centroid || c;
+      const dx = c.x - prevC.x;
+      const dy = c.y - prevC.y;
+      const dist = twoFingerDist();
+      const prevDist = touch.pinchPrevDist || dist;
+      const factor = dist > 0 && prevDist > 0 ? dist / prevDist : 1;
+      if (Math.abs(factor - 1) > 0.0001) {
+        zoomViewByFactor(factor, c.x, c.y);
+      }
+      if (dx || dy) {
+        const view = state.view;
+        const m = computeViewportMetrics();
+        if (m && m.isZoomed) {
+          if (m.overflowX > 2) {
+            view.panX = clamp01(view.panX - dx / m.overflowX);
+            view.targetPanX = view.panX;
+          }
+          if (m.overflowY > 2) {
+            view.panY = clamp01(view.panY - dy / m.overflowY);
+            view.targetPanY = view.panY;
+          }
+          view.manualPauseUntil = performance.now() + 1800;
+          applyViewportTransform();
+        }
+      }
+      touch.pinchPrevDist = dist;
+      touch.centroid = c;
+      return;
+    }
     if (c && touch.centroid) {
       const dx = c.x - touch.centroid.x;
       const dy = c.y - touch.centroid.y;
@@ -2278,7 +3297,8 @@ function handleTouchUp(e) {
   if (touch.mode === 'scroll') {
     if (touch.pointers.size === 0) {
       const dur = now - touch.startT;
-      if (!isCancel && dur <= TAP_MAX_MS && touch.scrollMoved <= TAP_MAX_MOVE) {
+      const wasPinch = touch.twoFingerLocked === 'pinch';
+      if (!wasPinch && !isCancel && dur <= TAP_MAX_MS && touch.scrollMoved <= TAP_MAX_MOVE) {
         // Two-finger tap -> right click
         sendControl({ t: 'mb', b: 2, d: 1 });
         sendControl({ t: 'mb', b: 2, d: 0 });
@@ -2288,6 +3308,7 @@ function handleTouchUp(e) {
       touch.pendingDrag = false;
       touch.scrollAccumX = 0;
       touch.scrollAccumY = 0;
+      resetTouchPinch();
       cancelDragTimer();
     } else if (touch.pointers.size === 1) {
       // One finger lifted mid-scroll; wait until all fingers are up
@@ -2295,8 +3316,10 @@ function handleTouchUp(e) {
       touch.centroid = null;
       touch.scrollAccumX = 0;
       touch.scrollAccumY = 0;
+      resetTouchPinch();
     } else {
       touch.centroid = twoFingerCentroid();
+      touch.pinchPrevDist = twoFingerDist();
     }
     return;
   }
@@ -4075,6 +5098,10 @@ function wireEvents() {
   els.inputLayer.addEventListener('contextmenu', (e) => e.preventDefault());
   els.inputLayer.addEventListener('wheel', onWheel, { passive: false });
   els.inputLayer.addEventListener('dblclick', (e) => e.preventDefault());
+  els.inputLayer.addEventListener('pointerleave', () => {
+    state.view.edgeVelX = 0;
+    state.view.edgeVelY = 0;
+  });
 
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
@@ -4132,6 +5159,8 @@ function wireEvents() {
   els.remoteVideo.addEventListener('loadedmetadata', onRemoteVideoResize);
 
   window.addEventListener('blur', () => {
+    cancelEdgePan();
+    viewShortcutKeys.clear();
     if (state.inSession) {
       sendControl({ t: 'reset' });
       clearStickyModifiers(false);
@@ -4157,6 +5186,9 @@ function wireEvents() {
   window.addEventListener('online', () => {
     onAppResume();
   });
+
+  /* Viewport zoom / pan controls */
+  wireViewportControls();
 
   /* HUD controls */
   els.btnHudToggle.addEventListener('click', () => {
@@ -4664,12 +5696,21 @@ function init() {
   if (els.liveKeyInput) els.liveKeyInput.value = LIVE_SENTINEL;
 
   if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', syncVisualViewport);
+    window.visualViewport.addEventListener('resize', () => {
+      syncVisualViewport();
+      applyViewportTransform();
+    });
     window.visualViewport.addEventListener('scroll', syncVisualViewport);
   }
-  window.addEventListener('resize', syncVisualViewport);
+  window.addEventListener('resize', () => {
+    syncVisualViewport();
+    applyViewportTransform();
+  });
   window.addEventListener('orientationchange', () => {
-    setTimeout(syncVisualViewport, 150);
+    setTimeout(() => {
+      syncVisualViewport();
+      applyViewportTransform();
+    }, 150);
   });
   syncVisualViewport();
 

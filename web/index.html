@@ -15,7 +15,7 @@
   <script>
     try { if (localStorage.getItem('campusdesk.theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (e) {}
   </script>
-  <link rel="stylesheet" href="/style.css?v=20261223j">
+  <link rel="stylesheet" href="/style.css?v=20261223k">
 </head>
 <body>
   <div id="app">
@@ -50,6 +50,7 @@
           <div class="hud-actions">
             <button id="btnMode" class="hud-btn" title="Toggle trackpad / direct touch">Mode: Trackpad</button>
             <button id="btnMonitor" class="hud-btn screen hidden" title="Switch monitor">Screen</button>
+            <button id="btnViewMode" class="hud-btn" title="Viewport zoom: Fit / 1:1 / Fill (Ctrl+Alt+Wheel)">View: Fit</button>
             <button id="btnKeyframe" class="hud-btn" title="Request IDR keyframe">Keyframe</button>
             <button id="btnFullscreen" class="hud-btn" title="Toggle fullscreen (locks shortcuts under HTTPS; Alt+~ switches remote windows)">Fullscreen</button>
             <button id="btnLiveKeyboard" class="hud-btn" title="Toggle live virtual keyboard">⌨ Keyboard</button>
@@ -58,6 +59,32 @@
             <button id="btnDisconnect" class="hud-btn danger" title="Disconnect">Disconnect</button>
           </div>
         </div>
+      </div>
+
+      <!-- Floating viewport zoom/pan mini-bar (shown when zoomed) -->
+      <div id="viewBar" class="view-bar hidden" role="toolbar" aria-label="Viewport zoom and pan">
+        <div class="vb-group">
+          <button id="btnViewTop" class="vb-btn" type="button" title="Jump to top (Ctrl+Alt+1)">Top</button>
+          <button id="btnViewMid" class="vb-btn" type="button" title="Jump to middle (Ctrl+Alt+2)">Mid</button>
+          <button id="btnViewBot" class="vb-btn" type="button" title="Jump to bottom (Ctrl+Alt+3)">Bot</button>
+        </div>
+        <span class="vb-sep" aria-hidden="true"></span>
+        <div class="vb-group">
+          <button id="btnViewZoomOut" class="vb-btn vb-icon" type="button" title="Zoom out (Ctrl+Alt+-)" aria-label="Zoom out">−</button>
+          <span id="viewZoomLabel" class="vb-zoom">1:1</span>
+          <button id="btnViewZoomIn" class="vb-btn vb-icon" type="button" title="Zoom in (Ctrl+Alt+=)" aria-label="Zoom in">+</button>
+        </div>
+        <span class="vb-sep" aria-hidden="true"></span>
+        <button id="btnViewFollow" class="vb-btn active" type="button" title="Auto-follow remote cursor">Follow</button>
+        <button id="btnViewFit" class="vb-btn" type="button" title="Reset to Fit (Ctrl+Alt+0)">Fit</button>
+      </div>
+
+      <!-- Draggable viewport scrollbars (shown only when zoomed view overflows) -->
+      <div id="viewScrollY" class="view-scroll view-scroll-y hidden" aria-hidden="true">
+        <div id="viewScrollThumbY" class="view-scroll-thumb"></div>
+      </div>
+      <div id="viewScrollX" class="view-scroll view-scroll-x hidden" aria-hidden="true">
+        <div id="viewScrollThumbX" class="view-scroll-thumb"></div>
       </div>
 
       <!-- Remote clipboard banner -->
@@ -243,6 +270,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="/app.js?v=20261223j"></script>
+  <script src="/app.js?v=20261223k"></script>
 </body>
 </html>

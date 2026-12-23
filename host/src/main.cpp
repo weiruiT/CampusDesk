@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstddef>
@@ -517,6 +518,15 @@ int findSpsProfileIdc(const std::vector<uint8_t>& data) {
     return -1;
 }
 
+static void normalizeCursorToRect(POINT pt, const RECT& rect, double& outX, double& outY,
+                                  bool& outInside) {
+    const long w = std::max<long>(1, rect.right - rect.left);
+    const long h = std::max<long>(1, rect.bottom - rect.top);
+    outInside = (pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom);
+    outX = std::clamp(static_cast<double>(pt.x - rect.left) / static_cast<double>(w), 0.0, 1.0);
+    outY = std::clamp(static_cast<double>(pt.y - rect.top) / static_cast<double>(h), 0.0, 1.0);
+}
+
 int runSelfTest(const Options& opt) {
     std::printf("[self-test] CampusDesk host offline diagnostics (1.5s)\n");
     std::fflush(stdout);
@@ -932,6 +942,28 @@ int runSelfTest(const Options& opt) {
     std::printf("[self-test] RTP MTU guard (IPv6+SRTP <= 1280): %s (max_rtp=%zu max_ipv6_srtp=%zu)\n",
                 mtuOk ? "OK" : "FAIL", maxRtpBytes, maxIpv6SrtpBytes);
 
+    bool cursorTelemetryOk = true;
+    {
+        double nx = 0.0, ny = 0.0;
+        bool inside = false;
+        const RECT normalRect{0, 0, 1920, 1080};
+        normalizeCursorToRect(POINT{960, 540}, normalRect, nx, ny, inside);
+        if (std::fabs(nx - 0.5) > 1e-6 || std::fabs(ny - 0.5) > 1e-6 || !inside) {
+            cursorTelemetryOk = false;
+        }
+        const RECT rotatedRect{-1080, -440, 0, 1480};
+        normalizeCursorToRect(POINT{-540, 520}, rotatedRect, nx, ny, inside);
+        if (std::fabs(nx - 0.5) > 1e-6 || std::fabs(ny - 0.5) > 1e-6 || !inside) {
+            cursorTelemetryOk = false;
+        }
+        normalizeCursorToRect(POINT{100, 100}, rotatedRect, nx, ny, inside);
+        if (std::fabs(nx - 1.0) > 1e-6 || std::fabs(ny - 0.28125) > 1e-4 || inside) {
+            cursorTelemetryOk = false;
+        }
+    }
+    std::printf("[self-test] cursor telemetry normalize: %s\n",
+                cursorTelemetryOk ? "OK" : "FAIL");
+
     std::string ftErr;
     const bool ftOk = FileTransferManager::runSelfTest(&ftErr);
     std::printf("[self-test] file transfer guard (sanitize/dedup): %s%s%s\n",
@@ -949,7 +981,8 @@ int runSelfTest(const Options& opt) {
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
-                      profileValid && pixelsValid && mtuOk && ftOk && clipImgOk;
+                      profileValid && pixelsValid && mtuOk && ftOk && clipImgOk &&
+                      cursorTelemetryOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -1148,6 +1181,7 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, std::shared_ptr<FileTransferManager>> fileManagers;
     std::unordered_map<std::string, std::string> clientIps;
     std::unordered_map<std::string, bool> connectedNotified;
+    std::unordered_map<std::string, bool> cursorInitialSent;
     int activeMonitor = opt.monitor;
     std::atomic<int> requestedMonitor{-1};
 
@@ -1314,6 +1348,7 @@ int main(int argc, char** argv) {
         sessions.clear();
         clientIps.clear();
         connectedNotified.clear();
+        cursorInitialSent.clear();
         input.releaseAll();
     };
 
@@ -1336,6 +1371,7 @@ int main(int argc, char** argv) {
                 logLine("client %s session closed", it->first.c_str());
                 it->second->close();
                 removeFileManager(it->first);
+                cursorInitialSent.erase(it->first);
                 auto ipIt = clientIps.find(it->first);
                 closedClients.emplace_back(it->first,
                                            ipIt != clientIps.end() ? ipIt->second : std::string());
@@ -1885,6 +1921,11 @@ int main(int argc, char** argv) {
     Clock::time_point diagLastLoop{};
     bool diagWindowActive = false;
 
+    Clock::time_point lastCursorSendAt{};
+    POINT lastCursorPt{INT_MIN, INT_MIN};
+    bool lastCursorInside = false;
+    int lastCursorMonitor = -1;
+
     while (g_running.load()) {
         if (!ws && Clock::now() >= nextWsAttempt) {
             connectWs();
@@ -1999,6 +2040,48 @@ int main(int argc, char** argv) {
             if (input.pollClipboardChange(clip)) {
                 for (auto& kv : sessions) {
                     kv.second->sendClipboard(clip);
+                }
+            }
+        }
+
+        // Host cursor position telemetry over the unreliable mouse-move DataChannel.
+        if (!sessions.empty()) {
+            const auto cursorNow = Clock::now();
+            bool needInitialCursor = false;
+            for (const auto& kv : sessions) {
+                if (!kv.second->isClosed() && kv.second->isMouseOpen() &&
+                    !cursorInitialSent[kv.first]) {
+                    needInitialCursor = true;
+                    break;
+                }
+            }
+            if (needInitialCursor || activeMonitor != lastCursorMonitor ||
+                cursorNow - lastCursorSendAt >= std::chrono::milliseconds(33)) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    double nx = 0.0;
+                    double ny = 0.0;
+                    bool inside = false;
+                    normalizeCursorToRect(pt, capture.monitorRect(), nx, ny, inside);
+                    const bool changed =
+                        activeMonitor != lastCursorMonitor ||
+                        std::abs(pt.x - lastCursorPt.x) >= 2 ||
+                        std::abs(pt.y - lastCursorPt.y) >= 2 || inside != lastCursorInside;
+                    if (changed || needInitialCursor) {
+                        for (auto& kv : sessions) {
+                            if (kv.second->isClosed() || !kv.second->isMouseOpen()) continue;
+                            if (!changed && cursorInitialSent[kv.first]) continue;
+                            if (kv.second->sendCursorPos(nx, ny, inside)) {
+                                cursorInitialSent[kv.first] = true;
+                            }
+                        }
+                        if (changed) {
+                            lastCursorPt = pt;
+                            lastCursorInside = inside;
+                            lastCursorMonitor = activeMonitor;
+                            lastCursorSendAt = cursorNow;
+                        }
+                    }
                 }
             }
         }
