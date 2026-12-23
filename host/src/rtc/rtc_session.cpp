@@ -345,12 +345,6 @@ bool RtcSession::start() {
         auto diagMonitor = std::make_shared<DiagPacketMonitor>(
             m_statRtpSent, m_statMaxRtpBytes, m_statNackRecv);
         packetizer->addToChain(diagMonitor);
-        // 16 Mbps with a 1ms tick: each tick releases at most 2KB (1-2 UDP
-        // packets), so a keyframe spreads out with no Wi-Fi microbursts while
-        // the sustained ceiling stays 4x the 4 Mbps video bitrate.
-        auto pacingHandler = std::make_shared<rtc::PacingHandler>(16'000'000.0,
-                                                                  std::chrono::milliseconds(1));
-        packetizer->addToChain(pacingHandler);
 
         videoTrack->setMediaHandler(packetizer);
         videoTrack->onOpen([this]() {
@@ -517,11 +511,9 @@ bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k
                 srReporter->setNeedsToReport();
             }
         }
-        // Note: when PacingHandler is in the media chain, it buffers outgoing
-        // packets and clears the vector, causing Track::send() to return false
-        // even though the frame was accepted and scheduled for paced delivery.
-        track->send(reinterpret_cast<const rtc::byte*>(data), size);
-        return true;
+        // No pacing handler: every fragment fits a single UDP datagram, so
+        // sending directly avoids timer-jitter queue growth and RTCP SR skew.
+        return track->send(reinterpret_cast<const rtc::byte*>(data), size);
     } catch (const std::exception&) {
         return false;
     } catch (...) {

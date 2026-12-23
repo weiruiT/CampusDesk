@@ -8,7 +8,9 @@
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  themeColorMeta: $('themeColorMeta'),
   overlay: $('connectOverlay'),
+  btnThemeConnect: $('btnThemeConnect'),
   tokenInput: $('tokenInput'),
   btnTokenToggle: $('btnTokenToggle'),
   saveToken: $('saveToken'),
@@ -28,6 +30,7 @@ const els = {
   hudStatusDot: $('hudStatusDot'),
   hudTitle: $('hudTitle'),
   hudStatus: $('hudStatus'),
+  btnThemeHud: $('btnThemeHud'),
   btnHudToggle: $('btnHudToggle'),
   hudIce: $('hudIce'),
   hudRtt: $('hudRtt'),
@@ -2376,7 +2379,56 @@ async function handleRemoteClip(text) {
  * Event wiring
  * ========================================================================= */
 
+const THEME_KEY = 'campusdesk.theme';
+const THEME_META = { light: '#FAF9F7', dark: '#15181D' };
+
+function isDarkTheme() {
+  return document.documentElement.dataset.theme === 'dark';
+}
+
+function applyTheme(dark, persist) {
+  document.documentElement.dataset.theme = dark ? 'dark' : '';
+  if (els.themeColorMeta) {
+    els.themeColorMeta.setAttribute('content', dark ? THEME_META.dark : THEME_META.light);
+  }
+  if (els.btnThemeConnect) {
+    els.btnThemeConnect.textContent = dark ? 'Warm Paper' : 'Ink Dark';
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+    } catch (err) {
+      /* storage unavailable */
+    }
+  }
+}
+
+function initTheme() {
+  let dark = isDarkTheme();
+  try {
+    dark = localStorage.getItem(THEME_KEY) === 'dark';
+  } catch (err) {
+    /* storage unavailable */
+  }
+  applyTheme(dark, false);
+}
+
+function toggleTheme() {
+  applyTheme(!isDarkTheme(), true);
+}
+
 function wireEvents() {
+  /* Theme */
+  els.btnThemeConnect.addEventListener('click', () => {
+    toggleTheme();
+    els.btnThemeConnect.blur();
+  });
+  els.btnThemeHud.addEventListener('click', () => {
+    toggleTheme();
+    if (state.liveKeyboard) keepLiveKeyboardFocus();
+    else els.btnThemeHud.blur();
+  });
+
   /* Overlay */
   els.btnConnect.addEventListener('click', connectToServer);
   els.tokenInput.addEventListener('keydown', (e) => {
@@ -2688,6 +2740,7 @@ function init() {
 
   state.touchMode = TOUCH_DEVICE ? 'trackpad' : 'direct';
   state.iceServers = [];
+  initTheme();
   updateHud();
   renderHosts();
   setConnectStatus(

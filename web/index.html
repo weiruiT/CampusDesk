@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#0b0f17">
+  <meta name="theme-color" id="themeColorMeta" content="#FAF9F7">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -12,7 +12,10 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css?v=20261223d">
+  <script>
+    try { if (localStorage.getItem('campusdesk.theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/style.css?v=20261223e">
 </head>
 <body>
   <div id="app">
@@ -31,6 +34,7 @@
           <span id="hudStatusDot" class="dot"></span>
           <span id="hudTitle" class="hud-title">CampusDesk</span>
           <span id="hudStatus" class="hud-status">Connecting</span>
+          <button id="btnThemeHud" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">◐</button>
           <button id="btnHudToggle" class="icon-btn" title="Collapse / expand HUD" aria-label="Toggle HUD">▾</button>
         </div>
         <div id="hudBody" class="hud-body">
@@ -164,8 +168,10 @@
             <h1>CampusDesk</h1>
             <p>Low-latency WebRTC remote desktop</p>
           </div>
+          <button id="btnThemeConnect" class="theme-btn" type="button" title="Switch Warm Paper / Ink Dark theme">Ink Dark</button>
         </div>
 
+        <div class="section-kicker"><span class="kicker-num">01</span><span>SERVER ACCESS</span></div>
         <label for="tokenInput" class="field-label">Server Token</label>
         <div class="token-row">
           <input id="tokenInput" type="password" placeholder="Shared token" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
@@ -183,7 +189,7 @@
         </div>
 
         <div class="hosts-head">
-          <span>Online Hosts</span>
+          <span class="section-kicker"><span class="kicker-num">02</span><span>ONLINE HOSTS</span></span>
           <span id="hostCount" class="host-count">0</span>
         </div>
         <div id="hostList" class="host-list">
@@ -195,6 +201,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="/app.js?v=20261223d"></script>
+  <script src="/app.js?v=20261223e"></script>
 </body>
 </html>
