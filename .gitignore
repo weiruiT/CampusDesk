@@ -15,11 +15,12 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Local certs & secrets
+# Local certs, logs & secrets
 *.pem
 *.key
 *.crt
 .env
+logs/
 
 # OS / IDE
 .DS_Store

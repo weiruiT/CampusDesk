@@ -146,6 +146,21 @@ RtcSession::~RtcSession() {
     pc.reset();
 }
 
+void RtcSession::emitDiag(const std::string& line) {
+    if (m_callbacks.onDiag) {
+        m_callbacks.onDiag(line);
+    }
+}
+
+RtcSessionStats RtcSession::takeStats() {
+    RtcSessionStats stats;
+    stats.pli = m_statPli.exchange(0, std::memory_order_relaxed);
+    stats.kfCmd = m_statKfCmd.exchange(0, std::memory_order_relaxed);
+    stats.inputRecv = m_statInputRecv.exchange(0, std::memory_order_relaxed);
+    stats.backpressureDrops = m_statBackpressureDrops.exchange(0, std::memory_order_relaxed);
+    return stats;
+}
+
 bool RtcSession::start() {
     if (m_pc) return true;
 
@@ -169,6 +184,8 @@ bool RtcSession::start() {
                              stateName(state));
                 std::fflush(stdout);
             }
+            emitDiag("PeerConnection state=" + std::string(stateName(state)) + " client=" +
+                     m_clientId);
             if (m_closing.load()) return;
             if (terminal) {
                 m_videoOpen.store(false);
@@ -194,6 +211,7 @@ bool RtcSession::start() {
                              iceStateName(state));
                 std::fflush(stdout);
             }
+            emitDiag("IceState=" + std::string(iceStateName(state)) + " client=" + m_clientId);
         });
 
         pc->onLocalDescription([this](rtc::Description desc) {
@@ -240,6 +258,8 @@ bool RtcSession::start() {
         auto nackResponder = std::make_shared<rtc::RtcpNackResponder>(2048);
         packetizer->addToChain(nackResponder);
         auto pliHandler = std::make_shared<rtc::PliHandler>([this]() {
+            m_statPli.fetch_add(1, std::memory_order_relaxed);
+            emitDiag("PLI received client=" + m_clientId);
             if (m_closing.load()) return;
             if (m_verbose) {
                 std::fprintf(stdout, "[rtc] client %s PLI keyframe requested\n",
@@ -260,6 +280,7 @@ bool RtcSession::start() {
 
         videoTrack->setMediaHandler(packetizer);
         videoTrack->onOpen([this]() {
+            emitDiag("videoTrack open client=" + m_clientId);
             if (m_closing.load()) return;
             m_videoOpen.store(true);
             if (m_callbacks.onVideoOpen) {
@@ -267,12 +288,14 @@ bool RtcSession::start() {
             }
         });
         videoTrack->onClosed([this]() {
+            emitDiag("videoTrack closed client=" + m_clientId);
             const bool wasOpen = m_videoOpen.exchange(false);
             if (wasOpen && !m_closing.load() && m_callbacks.onVideoClosed) {
                 m_callbacks.onVideoClosed();
             }
         });
-        videoTrack->onError([this](std::string) {
+        videoTrack->onError([this](std::string err) {
+            emitDiag("videoTrack error: " + err + " client=" + m_clientId);
             m_videoOpen.store(false);
         });
 
@@ -397,6 +420,7 @@ bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k
     // queued latency never snowballs. Keyframes may be large; let them through.
     try {
         if (track->bufferedAmount() > kBackpressureBytes && !looksLikeKeyframe(data, size)) {
+            m_statBackpressureDrops.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
     } catch (...) {
@@ -496,6 +520,7 @@ void RtcSession::handleMessage(const std::string& text) {
     const std::string t = j.value("t", std::string());
 
     if (t == "mm") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         if (!j.contains("x") || !j.contains("y") || !j["x"].is_number() || !j["y"].is_number()) {
             return;
         }
@@ -503,6 +528,7 @@ void RtcSession::handleMessage(const std::string& text) {
             m_callbacks.onMouseMove(getDouble(j, "x", 0.0), getDouble(j, "y", 0.0));
         }
     } else if (t == "mr") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         if (!j.contains("dx") || !j.contains("dy")) return;
         if (m_callbacks.onMouseRelative) {
             const int dx = static_cast<int>(std::lround(getDouble(j, "dx", 0.0)));
@@ -510,6 +536,7 @@ void RtcSession::handleMessage(const std::string& text) {
             m_callbacks.onMouseRelative(dx, dy);
         }
     } else if (t == "mb") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         const int button = getInt(j, "b", -1);
         if (button < 0 || button > 2) return;
         const bool down = getBool(j, "d", false);
@@ -523,12 +550,14 @@ void RtcSession::handleMessage(const std::string& text) {
             m_callbacks.onMouseButton(button, down, x, y);
         }
     } else if (t == "mw") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         const int dx = static_cast<int>(std::lround(getDouble(j, "dx", 0.0)));
         const int dy = static_cast<int>(std::lround(getDouble(j, "dy", 0.0)));
         if (m_callbacks.onMouseWheel) {
             m_callbacks.onMouseWheel(dx, dy);
         }
     } else if (t == "kb") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         const std::string code = j.value("code", std::string());
         const int vk = getInt(j, "vk", 0);
         const bool down = getBool(j, "d", false);
@@ -536,12 +565,14 @@ void RtcSession::handleMessage(const std::string& text) {
             m_callbacks.onKey(code, vk, down);
         }
     } else if (t == "text") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         if (j.contains("s") && j["s"].is_string()) {
             if (m_callbacks.onText) {
                 m_callbacks.onText(j["s"].get<std::string>());
             }
         }
     } else if (t == "reset") {
+        m_statInputRecv.fetch_add(1, std::memory_order_relaxed);
         if (m_callbacks.onReset) {
             m_callbacks.onReset();
         }
@@ -552,6 +583,8 @@ void RtcSession::handleMessage(const std::string& text) {
             }
         }
     } else if (t == "kf") {
+        m_statKfCmd.fetch_add(1, std::memory_order_relaxed);
+        emitDiag("kf cmd received client=" + m_clientId);
         if (m_callbacks.onKeyframeRequest) {
             m_callbacks.onKeyframeRequest();
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -16,8 +17,13 @@ TOKEN = "test-secret-token"
 
 
 @pytest.fixture
-def app():
-    return create_app(token=TOKEN, web_dir=WEB_DIR, ice_servers=[])
+def app(tmp_path):
+    return create_app(
+        token=TOKEN,
+        web_dir=WEB_DIR,
+        ice_servers=[],
+        telemetry_path=tmp_path / "client_telemetry.jsonl",
+    )
 
 
 @pytest.fixture
@@ -94,6 +100,42 @@ def test_index_served(client):
     icon = client.get("/icon.svg")
     assert icon.status_code == 200
     assert "svg" in icon.headers["content-type"]
+
+
+def test_cache_control_no_store_on_web_assets(client):
+    for path in ("/", "/app.js", "/style.css", "/index.html"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert r.headers.get("cache-control") == "no-store, max-age=0", path
+
+
+# ---------------------------------------------------------------------------
+# Client telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_client_telemetry_accepted_and_logged(client, app):
+    telemetry_path = app.state.hub.telemetry_path
+    with client.websocket_connect("/ws") as cws:
+        auth = auth_client(cws)
+        cws.send_json({"type": "telemetry", "fps": 30})
+        # accepted silently; next message must not be an error
+        cws.send_json({"type": "ws_ping"})
+        assert cws.receive_json() == {"type": "ws_pong"}
+        client_id = auth["clientId"]
+
+    assert telemetry_path.is_file()
+    lines = telemetry_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["client_id"] == client_id
+    assert entry["data"] == {"fps": 30}
+    assert "server_ts" in entry
+    assert "client_ip" in entry
+
+    tail = client.get("/api/telemetry/tail")
+    assert tail.status_code == 200
+    assert tail.json()["lines"] == lines
 
 
 # ---------------------------------------------------------------------------

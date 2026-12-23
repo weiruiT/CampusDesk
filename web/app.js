@@ -113,6 +113,8 @@ const state = {
   codecName: '',
   pairInfo: null,
   statsPrev: null,
+  inputSentTick: 0,
+  telemetryUaSent: false,
   stallTicks: 0,
   lastKfRequestAt: 0,
   packetsLost: 0,
@@ -460,6 +462,8 @@ function connectToHost(host) {
   state.codecName = '';
   state.pairInfo = null;
   state.statsPrev = null;
+  state.inputSentTick = 0;
+  state.telemetryUaSent = false;
   state.stallTicks = 0;
   state.lastKfRequestAt = 0;
   state.packetsLost = 0;
@@ -501,6 +505,7 @@ function closePeer() {
   state.pc = null;
   state.mouseDC = null;
   state.ctrlDC = null;
+  state.statsPrev = null;
   state.pendingCandidates = [];
   stopTimers();
 
@@ -568,6 +573,8 @@ function endSession(reason, notifyServer = true) {
   state.codecName = '';
   state.pairInfo = null;
   state.statsPrev = null;
+  state.inputSentTick = 0;
+  state.telemetryUaSent = false;
   state.stallTicks = 0;
   state.lastKfRequestAt = 0;
   state.packetsLost = 0;
@@ -836,11 +843,23 @@ function handleMeta(msg) {
  * DataChannel senders
  * ========================================================================= */
 
+const INPUT_MESSAGE_TYPES = new Set([
+  'mm',
+  'mr',
+  'mb',
+  'mw',
+  'kb',
+  'text',
+]);
+
 function sendControl(obj) {
   const dc = state.ctrlDC;
   if (dc && dc.readyState === 'open') {
     try {
       dc.send(JSON.stringify(obj));
+      if (obj && INPUT_MESSAGE_TYPES.has(obj.t)) {
+        state.inputSentTick += 1;
+      }
       return true;
     } catch (err) {
       return false;
@@ -854,6 +873,9 @@ function sendMouse(obj) {
   if (dc && dc.readyState === 'open') {
     try {
       dc.send(JSON.stringify(obj));
+      if (obj && INPUT_MESSAGE_TYPES.has(obj.t)) {
+        state.inputSentTick += 1;
+      }
       return true;
     } catch (err) {
       return false;
@@ -1096,6 +1118,28 @@ async function collectStats() {
     }
   });
 
+  let inboundTelemetry = {
+    pkts: null,
+    dPkts: null,
+    lost: null,
+    dLost: null,
+    bytes: null,
+    fRecv: null,
+    dFRecv: null,
+    fDec: null,
+    dFDec: null,
+    fDrop: null,
+    kfDec: null,
+    pli: null,
+    nack: null,
+    fir: null,
+    freezes: null,
+    freezeDur: null,
+    jitterMs: null,
+    jbufMs: null,
+    decImpl: '',
+  };
+
   if (inbound) {
     if (inbound.codecId && byId.has(inbound.codecId)) {
       const codec = byId.get(inbound.codecId);
@@ -1130,6 +1174,9 @@ async function collectStats() {
 
     let dFramesDecoded = 0;
     let dPackets = 0;
+    let dFramesReceived = 0;
+    let dLost = 0;
+    let jbufMs = null;
     let haveFrameDelta = false;
     if (prev && prev.time != null) {
       const dt = (now - prev.time) / 1000;
@@ -1158,6 +1205,34 @@ async function collectStats() {
             inbound.packetsReceived - prev.packetsReceived
           );
         }
+        if (
+          typeof inbound.framesReceived === 'number' &&
+          prev.framesReceived != null
+        ) {
+          dFramesReceived = Math.max(
+            0,
+            inbound.framesReceived - prev.framesReceived
+          );
+        }
+        if (
+          typeof inbound.packetsLost === 'number' &&
+          prev.packetsLost != null
+        ) {
+          dLost = Math.max(0, inbound.packetsLost - prev.packetsLost);
+        }
+        if (
+          typeof inbound.jitterBufferDelay === 'number' &&
+          typeof inbound.jitterBufferEmittedCount === 'number' &&
+          prev.jbufDelay != null &&
+          prev.jbufEmitted != null
+        ) {
+          const dDelay = inbound.jitterBufferDelay - prev.jbufDelay;
+          const dEmitted =
+            inbound.jitterBufferEmittedCount - prev.jbufEmitted;
+          if (dEmitted > 0) {
+            jbufMs = Math.round((dDelay / dEmitted) * 10000) / 10;
+          }
+        }
       }
     }
     if (!haveFrameDelta && typeof inbound.framesPerSecond === 'number') {
@@ -1169,6 +1244,52 @@ async function collectStats() {
       bytes: inbound.bytesReceived,
       frames: inbound.framesDecoded,
       packetsReceived: inbound.packetsReceived,
+      framesReceived: inbound.framesReceived,
+      packetsLost: inbound.packetsLost,
+      jbufDelay: inbound.jitterBufferDelay,
+      jbufEmitted: inbound.jitterBufferEmittedCount,
+    };
+
+    inboundTelemetry = {
+      pkts:
+        typeof inbound.packetsReceived === 'number'
+          ? inbound.packetsReceived
+          : 0,
+      dPkts,
+      lost:
+        typeof inbound.packetsLost === 'number' ? inbound.packetsLost : 0,
+      dLost,
+      bytes:
+        typeof inbound.bytesReceived === 'number' ? inbound.bytesReceived : 0,
+      fRecv:
+        typeof inbound.framesReceived === 'number'
+          ? inbound.framesReceived
+          : 0,
+      dFRecv: dFramesReceived,
+      fDec:
+        typeof inbound.framesDecoded === 'number' ? inbound.framesDecoded : 0,
+      dFDec: dFramesDecoded,
+      fDrop:
+        typeof inbound.framesDropped === 'number' ? inbound.framesDropped : 0,
+      kfDec:
+        typeof inbound.keyFramesDecoded === 'number'
+          ? inbound.keyFramesDecoded
+          : 0,
+      pli: typeof inbound.pliCount === 'number' ? inbound.pliCount : 0,
+      nack: typeof inbound.nackCount === 'number' ? inbound.nackCount : 0,
+      fir: typeof inbound.firCount === 'number' ? inbound.firCount : 0,
+      freezes:
+        typeof inbound.freezeCount === 'number' ? inbound.freezeCount : 0,
+      freezeDur:
+        typeof inbound.totalFreezesDuration === 'number'
+          ? inbound.totalFreezesDuration
+          : 0,
+      jitterMs:
+        inbound.jitter != null
+          ? Math.round(inbound.jitter * 10000) / 10
+          : null,
+      jbufMs,
+      decImpl: inbound.decoderImplementation || '',
     };
 
     if (
@@ -1233,6 +1354,37 @@ async function collectStats() {
       local: byId.get(pair.localCandidateId) || null,
       remote: byId.get(pair.remoteCandidateId) || null,
     };
+  }
+
+  const inputSent = state.inputSentTick;
+  state.inputSentTick = 0;
+  if (state.inSession) {
+    const video = els.remoteVideo;
+    const telemetry = {
+      type: 'telemetry',
+      hostId: state.hostId,
+      conn: pc.connectionState,
+      ice: pc.iceConnectionState,
+      route: classifyRoute(),
+      rttMs: state.rtt,
+      w: video.videoWidth,
+      h: video.videoHeight,
+      paused: video.paused,
+      readyState: video.readyState,
+      ct: Math.round(video.currentTime * 100) / 100,
+      inputSent,
+      hostFps: state.fps,
+      hostKbps: state.kbps,
+      decFps: state.statFps,
+      rxKbps: state.statKbps,
+      ...inboundTelemetry,
+    };
+    if (!state.telemetryUaSent) {
+      telemetry.ua = navigator.userAgent;
+    }
+    if (sendSignal(telemetry)) {
+      state.telemetryUaSent = true;
+    }
   }
 
   updateHud();

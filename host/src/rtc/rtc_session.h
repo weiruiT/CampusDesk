@@ -19,6 +19,14 @@ struct MonitorMeta {
     bool primary = false;
 };
 
+// Per-session diagnostic counters drained by the host's 1-Hz flight recorder.
+struct RtcSessionStats {
+    uint64_t pli = 0;
+    uint64_t kfCmd = 0;
+    uint64_t inputRecv = 0;
+    uint64_t backpressureDrops = 0;
+};
+
 // Owns one client's libdatachannel PeerConnection, sendonly H.264 video track,
 // and the "mouse-move" / "control" DataChannels.
 class RtcSession {
@@ -43,6 +51,8 @@ public:
         // Returns the JSON pong payload for a ping timestamp.
         std::function<std::string(uint64_t ts)> onPing;
         std::function<void(int monitorId)> onSwitchMonitor;
+        // Immediate diagnostic line for the host's flight recorder.
+        std::function<void(const std::string& line)> onDiag;
     };
 
     RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks,
@@ -73,12 +83,16 @@ public:
 
     void close();
 
+    // Atomically reads and resets the per-session diagnostic counters.
+    RtcSessionStats takeStats();
+
 private:
     static constexpr size_t kBackpressureBytes = 512 * 1024;
 
     void handleMessage(const std::string& text);
     bool sendControlJson(const std::string& payload);
     void sendMetaIfReady();
+    void emitDiag(const std::string& line);
 
     std::string m_clientId;
     std::vector<std::string> m_iceServers;
@@ -104,4 +118,9 @@ private:
     std::atomic<bool> m_controlOpen{false};
     std::atomic<bool> m_closed{false};
     std::atomic<bool> m_closing{false};
+
+    std::atomic<uint64_t> m_statPli{0};
+    std::atomic<uint64_t> m_statKfCmd{0};
+    std::atomic<uint64_t> m_statInputRecv{0};
+    std::atomic<uint64_t> m_statBackpressureDrops{0};
 };

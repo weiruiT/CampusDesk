@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -50,6 +51,8 @@ struct Options {
 
 std::atomic<bool> g_running{true};
 std::mutex g_logMutex;
+std::mutex g_diagMutex;
+FILE* g_diagFile = nullptr;
 
 BOOL WINAPI ctrlHandler(DWORD type) {
     if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT ||
@@ -74,6 +77,72 @@ void logLine(const char* fmt, ...) {
                 buf);
     std::fflush(stdout);
 }
+
+// Lightweight append-only diagnostic flight recorder (logs/host_diag.log).
+void diagOpen(const char* path) {
+    std::error_code ec;
+    std::filesystem::create_directories("logs", ec);
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    if (g_diagFile) {
+        std::fclose(g_diagFile);
+        g_diagFile = nullptr;
+    }
+    g_diagFile = std::fopen(path, "ab");
+}
+
+void diagClose() {
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    if (g_diagFile) {
+        std::fflush(g_diagFile);
+        std::fclose(g_diagFile);
+        g_diagFile = nullptr;
+    }
+}
+
+void diagWriteLine(const char* fmt, ...) {
+    char msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[2304];
+    std::snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] %s\n",
+                  static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                  static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                  static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                  static_cast<unsigned>(st.wMilliseconds), msg);
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    if (!g_diagFile) return;
+    std::fputs(line, g_diagFile);
+    std::fflush(g_diagFile);
+}
+
+struct DiagWindow {
+    uint64_t capOk = 0;
+    uint64_t capTimeout = 0;
+    uint64_t capAccessLost = 0;
+    uint64_t capErr = 0;
+    uint64_t encOk = 0;
+    uint64_t encFail = 0;
+    uint64_t encEmpty = 0;
+    uint64_t sentFrames = 0;
+    uint64_t sentKf = 0;
+    uint64_t sentBytes = 0;
+    uint64_t maxFrameBytes = 0;
+    uint64_t capMsCount = 0;
+    double capMsSum = 0.0;
+    double capMsMax = 0.0;
+    uint64_t convMsCount = 0;
+    double convMsSum = 0.0;
+    double convMsMax = 0.0;
+    uint64_t encMsCount = 0;
+    double encMsSum = 0.0;
+    double encMsMax = 0.0;
+    double maxLoopGapMs = 0.0;
+};
 
 std::string wideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -805,6 +874,11 @@ int main(int argc, char** argv) {
         return exitCode;
     }
 
+    diagOpen("logs/host_diag.log");
+    diagWriteLine("START hostId=%s name=\"%s\" server=%s fps=%d bitrate=%d monitor=%d",
+                  opt.hostId.c_str(), opt.hostName.c_str(), opt.server.c_str(), opt.fps,
+                  opt.bitrate, opt.monitor);
+
     // Shared state used across main thread and libdatachannel callback threads.
     std::mutex wsEventMutex;
     std::deque<WsEvent> wsEvents;
@@ -830,12 +904,18 @@ int main(int argc, char** argv) {
     std::string capErr;
     if (!capture.init(opt.monitor, &capErr)) {
         logLine("DXGI capture init failed: %s", capErr.c_str());
+        diagWriteLine("capture init failed: %s", capErr.c_str());
+        diagClose();
         if (coInit) CoUninitialize();
         return 1;
     }
     logLine("capture ready: monitor %d logical=%dx%d rotation=%s raw=%dx%d", opt.monitor,
             capture.width(), capture.height(), DxgiCapture::rotationName(capture.rotation()),
             capture.sourceWidth(), capture.sourceHeight());
+    diagWriteLine("capture ready: monitor=%d logical=%dx%d rotation=%s raw=%dx%d", opt.monitor,
+                  capture.width(), capture.height(),
+                  DxgiCapture::rotationName(capture.rotation()), capture.sourceWidth(),
+                  capture.sourceHeight());
 
     MfEncoder encoder;
     MfEncoder::Config encCfg;
@@ -845,6 +925,8 @@ int main(int argc, char** argv) {
     encCfg.bitrateKbps = opt.bitrate;
     if (!encoder.init(encCfg, &capErr)) {
         logLine("Media Foundation encoder init failed: %s", capErr.c_str());
+        diagWriteLine("encoder init failed: %s", capErr.c_str());
+        diagClose();
         capture.shutdown();
         if (coInit) CoUninitialize();
         return 1;
@@ -857,6 +939,10 @@ int main(int argc, char** argv) {
             encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
             encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(), encoder.fps(),
             encoder.bitrateKbps());
+    diagWriteLine("encoder ready: %s hardware=%s async=%s %dx%d @ %d fps %d kbps",
+                  encoder.encoderName().c_str(), encoder.isHardware() ? "yes" : "no",
+                  encoder.isAsync() ? "yes" : "no", encoder.width(), encoder.height(),
+                  encoder.fps(), encoder.bitrateKbps());
 
     WinInput input;
     input.setMonitorRect(capture.monitorRect());
@@ -933,6 +1019,7 @@ int main(int argc, char** argv) {
         cb.onSwitchMonitor = [&requestedMonitor](int monitorId) {
             requestedMonitor.store(monitorId);
         };
+        cb.onDiag = [](const std::string& line) { diagWriteLine("%s", line.c_str()); };
         return cb;
     };
 
@@ -1223,6 +1310,55 @@ int main(int argc, char** argv) {
     uint64_t encodeTimingCount = 0;
     double encodeTimingSumMs = 0.0;
 
+    // 1-Hz diagnostic flight recorder window (main-thread owned).
+    DiagWindow diagWin;
+    auto drainSessionStats = [&](uint64_t& pli, uint64_t& kfCmd, uint64_t& inputRecv,
+                                 uint64_t& drops) {
+        for (auto& kv : sessions) {
+            const RtcSessionStats s = kv.second->takeStats();
+            pli += s.pli;
+            kfCmd += s.kfCmd;
+            inputRecv += s.inputRecv;
+            drops += s.backpressureDrops;
+        }
+    };
+    auto emitDiagSummary = [&]() {
+        uint64_t pli = 0;
+        uint64_t kfCmd = 0;
+        uint64_t inputRecv = 0;
+        uint64_t drops = 0;
+        drainSessionStats(pli, kfCmd, inputRecv, drops);
+        const double avgCapMs =
+            diagWin.capMsCount > 0 ? diagWin.capMsSum / static_cast<double>(diagWin.capMsCount) : 0.0;
+        const double avgConvMs =
+            diagWin.convMsCount > 0 ? diagWin.convMsSum / static_cast<double>(diagWin.convMsCount) : 0.0;
+        const double avgEncMs =
+            diagWin.encMsCount > 0 ? diagWin.encMsSum / static_cast<double>(diagWin.encMsCount) : 0.0;
+        diagWriteLine(
+            "SEC capOk=%llu capTimeout=%llu capAccessLost=%llu capErr=%llu "
+            "encOk=%llu encFail=%llu encEmpty=%llu "
+            "sentFrames=%llu sentKf=%llu sentBytes=%llu maxFrameBytes=%llu "
+            "avgCapMs=%.2f maxCapMs=%.2f avgConvMs=%.2f maxConvMs=%.2f "
+            "avgEncMs=%.2f maxEncMs=%.2f maxLoopGapMs=%.1f "
+            "pliRecv=%llu kfCmdRecv=%llu inputRecv=%llu backpressureDrops=%llu",
+            static_cast<unsigned long long>(diagWin.capOk),
+            static_cast<unsigned long long>(diagWin.capTimeout),
+            static_cast<unsigned long long>(diagWin.capAccessLost),
+            static_cast<unsigned long long>(diagWin.capErr),
+            static_cast<unsigned long long>(diagWin.encOk),
+            static_cast<unsigned long long>(diagWin.encFail),
+            static_cast<unsigned long long>(diagWin.encEmpty),
+            static_cast<unsigned long long>(diagWin.sentFrames),
+            static_cast<unsigned long long>(diagWin.sentKf),
+            static_cast<unsigned long long>(diagWin.sentBytes),
+            static_cast<unsigned long long>(diagWin.maxFrameBytes), avgCapMs, diagWin.capMsMax,
+            avgConvMs, diagWin.convMsMax, avgEncMs, diagWin.encMsMax, diagWin.maxLoopGapMs,
+            static_cast<unsigned long long>(pli), static_cast<unsigned long long>(kfCmd),
+            static_cast<unsigned long long>(inputRecv),
+            static_cast<unsigned long long>(drops));
+        diagWin = DiagWindow{};
+    };
+
     Clock::time_point lastEncodeErrorLog{};
     Clock::time_point lastKeyframePendingLog{};
     auto encodeAndSend = [&](const uint8_t* data, int w, int h, int stride, int64_t qpc,
@@ -1231,6 +1367,8 @@ int main(int argc, char** argv) {
         std::string encErr;
         const auto encodeStart = Clock::now();
         if (!encoder.encode(data, w, h, stride, force, out, &encErr)) {
+            ++diagWin.encFail;
+            diagWriteLine("encode failed: %s force=%d", encErr.c_str(), force ? 1 : 0);
             const auto now = Clock::now();
             if (now - lastEncodeErrorLog > std::chrono::seconds(1)) {
                 lastEncodeErrorLog = now;
@@ -1239,7 +1377,29 @@ int main(int argc, char** argv) {
             return false;
         }
         const auto encodeEnd = Clock::now();
-        if (out.data.empty()) return false;
+        {
+            const double convMs = encoder.lastConvertMs();
+            const double encMs = encoder.lastEncodeMs();
+            diagWin.convMsSum += convMs;
+            ++diagWin.convMsCount;
+            if (convMs > diagWin.convMsMax) diagWin.convMsMax = convMs;
+            diagWin.encMsSum += encMs;
+            ++diagWin.encMsCount;
+            if (encMs > diagWin.encMsMax) diagWin.encMsMax = encMs;
+            if (encMs > 40.0) {
+                diagWriteLine("encodeMs=%.2f > 40ms convMs=%.2f force=%d", encMs, convMs,
+                              force ? 1 : 0);
+            }
+        }
+        if (out.data.empty()) {
+            ++diagWin.encEmpty;
+            return false;
+        }
+        ++diagWin.encOk;
+        if (out.data.size() > 120000) {
+            diagWriteLine("frameBytes=%zu > 120000 keyframe=%d", out.data.size(),
+                          out.keyframe ? 1 : 0);
+        }
 
         const uint32_t ts = computeTs90k(qpc);
         int sentTo = 0;
@@ -1253,6 +1413,14 @@ int main(int argc, char** argv) {
             }
         }
         const auto sendEnd = Clock::now();
+        if (sentTo > 0) {
+            ++diagWin.sentFrames;
+            if (out.keyframe) ++diagWin.sentKf;
+            diagWin.sentBytes += out.data.size();
+            if (out.data.size() > diagWin.maxFrameBytes) {
+                diagWin.maxFrameBytes = out.data.size();
+            }
+        }
 
         const double encodeMs = std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count();
         const double sendMs = std::chrono::duration<double, std::milli>(sendEnd - sendStart).count();
@@ -1292,6 +1460,9 @@ int main(int argc, char** argv) {
     const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
     Clock::time_point nextFrameDeadline{};
     bool haveDeadline = false;
+    Clock::time_point diagWindowStart{};
+    Clock::time_point diagLastLoop{};
+    bool diagWindowActive = false;
 
     while (g_running.load()) {
         if (!ws && Clock::now() >= nextWsAttempt) {
@@ -1414,11 +1585,29 @@ int main(int argc, char** argv) {
 
         if (!anyVideo) {
             haveDeadline = false;
+            diagWindowActive = false;
+            diagLastLoop = Clock::time_point{};
+            diagWin = DiagWindow{};
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
 
         const auto now = Clock::now();
+        if (!diagWindowActive) {
+            diagWindowActive = true;
+            diagWindowStart = now;
+            diagLastLoop = Clock::time_point{};
+        }
+        if (diagLastLoop != Clock::time_point{}) {
+            const double gapMs =
+                std::chrono::duration<double, std::milli>(now - diagLastLoop).count();
+            if (gapMs > diagWin.maxLoopGapMs) diagWin.maxLoopGapMs = gapMs;
+        }
+        diagLastLoop = now;
+        if (now - diagWindowStart >= std::chrono::seconds(1)) {
+            emitDiagSummary();
+            diagWindowStart = now;
+        }
         int waitMs = 16;
         if (haveDeadline && now < nextFrameDeadline) {
             const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1443,6 +1632,7 @@ int main(int argc, char** argv) {
         }
 
         if (res == CaptureResult::Timeout) {
+            ++diagWin.capTimeout;
             // On an idle desktop, still emit requested keyframes from the cached frame.
             checkResync();
             if (keyframeNeeded.load() && haveCachedFrame && !cachedFrame.empty()) {
@@ -1466,14 +1656,25 @@ int main(int argc, char** argv) {
             continue;
         }
         if (res == CaptureResult::AccessLost) {
+            ++diagWin.capAccessLost;
+            diagWriteLine("capture access_lost: %s", captureError.c_str());
             logLine("capture: %s", captureError.c_str());
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
         if (res == CaptureResult::Error) {
+            ++diagWin.capErr;
+            diagWriteLine("capture error: %s", captureError.c_str());
             logLine("capture error: %s", captureError.c_str());
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
+        }
+        ++diagWin.capOk;
+        {
+            const double capMs = capture.lastCaptureMs();
+            diagWin.capMsSum += capMs;
+            ++diagWin.capMsCount;
+            if (capMs > diagWin.capMsMax) diagWin.capMsMax = capMs;
         }
 
         // Cap frame rate: if a new frame arrived early, hold it until its slot.
@@ -1550,5 +1751,6 @@ int main(int argc, char** argv) {
     capture.shutdown();
     if (coInit) CoUninitialize();
     logLine("exit");
+    diagClose();
     return exitCode;
 }

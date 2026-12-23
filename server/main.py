@@ -11,6 +11,7 @@ import socket
 import sys
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
+LOG_DIR = BASE_DIR / "logs"
+TELEMETRY_LOG = LOG_DIR / "client_telemetry.jsonl"
 
 DEFAULT_TOKEN = "campusdesk"
 
@@ -34,9 +37,15 @@ class Conn:
 
 
 class SignalingHub:
-    def __init__(self, token: str, ice_servers: list[dict[str, Any]] | None = None):
+    def __init__(
+        self,
+        token: str,
+        ice_servers: list[dict[str, Any]] | None = None,
+        telemetry_path: Path | str | None = None,
+    ):
         self.token = token
         self.ice_servers = ice_servers or []
+        self.telemetry_path = Path(telemetry_path) if telemetry_path else TELEMETRY_LOG
         self.hosts: dict[str, Conn] = {}
         self.clients: dict[str, Conn] = {}
         self.host_clients: dict[str, set[str]] = {}
@@ -237,6 +246,33 @@ class SignalingHub:
                 },
             )
 
+    def record_telemetry(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> None:
+        client = getattr(ws, "client", None)
+        client_ip = getattr(client, "host", None)
+        entry = {
+            "server_ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "client_ip": client_ip,
+            "client_id": conn.conn_id,
+            "data": {k: v for k, v in msg.items() if k != "type"},
+        }
+        try:
+            self.telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.telemetry_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
+        except OSError:
+            pass
+
+    def telemetry_tail(self, limit: int = 20) -> list[str]:
+        try:
+            if not self.telemetry_path.is_file():
+                return []
+            lines = self.telemetry_path.read_text(encoding="utf-8").splitlines()
+            return lines[-limit:]
+        except OSError:
+            return []
+
     async def handle_client_disconnect(self, conn: Conn, msg: dict[str, Any]) -> None:
         host_id = msg.get("hostId")
         if not isinstance(host_id, str) or not conn.conn_id:
@@ -277,14 +313,24 @@ def create_app(
     token: str | None = None,
     web_dir: Path | str | None = None,
     ice_servers: list[dict[str, Any]] | None = None,
+    telemetry_path: Path | str | None = None,
 ) -> FastAPI:
     hub = SignalingHub(
         token=token or os.environ.get("CAMPUSDESK_TOKEN") or DEFAULT_TOKEN,
         ice_servers=ice_servers if ice_servers is not None else [],
+        telemetry_path=telemetry_path,
     )
 
     app = FastAPI(title="CampusDesk", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.hub = hub
+
+    @app.middleware("http")
+    async def no_cache_web_assets(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.endswith((".html", ".js", ".css")):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+        return response
 
     @app.get("/api/health")
     async def health() -> JSONResponse:
@@ -293,6 +339,10 @@ def create_app(
     @app.get("/api/config")
     async def config() -> JSONResponse:
         return JSONResponse({"iceServers": hub.ice_servers})
+
+    @app.get("/api/telemetry/tail")
+    async def telemetry_tail() -> JSONResponse:
+        return JSONResponse({"lines": hub.telemetry_tail(20)})
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -346,6 +396,8 @@ def create_app(
                         await hub.handle_ice(conn, msg)
                     elif mtype == "disconnect":
                         await hub.handle_client_disconnect(conn, msg)
+                    elif mtype == "telemetry":
+                        hub.record_telemetry(ws, conn, msg)
                     else:
                         await hub.send_error(
                             ws, "invalid_message", f"Unsupported type '{mtype}'"
