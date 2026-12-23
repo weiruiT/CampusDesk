@@ -153,6 +153,11 @@ const state = {
   pingTimer: null,
   statsTimer: null,
   initialKfTimer: null,
+  wsPingTimer: null,
+  wsPongTimer: null,
+  wsConnectTimer: null,
+  offerTimeoutTimer: null,
+  webrtcConnectTimer: null,
 
   filePanelOpen: false,
   fileMaxBytes: 524288000,
@@ -237,6 +242,103 @@ function sendSignal(obj) {
   return false;
 }
 
+function clearWsTimers() {
+  if (state.wsPingTimer) {
+    clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+  if (state.wsPongTimer) {
+    clearTimeout(state.wsPongTimer);
+    state.wsPongTimer = null;
+  }
+  if (state.wsConnectTimer) {
+    clearTimeout(state.wsConnectTimer);
+    state.wsConnectTimer = null;
+  }
+}
+
+function clearSessionConnectTimers() {
+  if (state.offerTimeoutTimer) {
+    clearTimeout(state.offerTimeoutTimer);
+    state.offerTimeoutTimer = null;
+  }
+  if (state.webrtcConnectTimer) {
+    clearTimeout(state.webrtcConnectTimer);
+    state.webrtcConnectTimer = null;
+  }
+}
+
+function isRateLimited() {
+  return typeof state.rateLimitedUntil === 'number' && Date.now() < state.rateLimitedUntil;
+}
+
+function reconnectSignalingFallback(statusText) {
+  resetConnectButton('Reconnect');
+  setConnectStatus(statusText || 'Signaling timed out — tap Reconnect', 'err');
+}
+
+function discardWs(ws) {
+  if (!ws) return;
+  try {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    ws.close();
+  } catch (err) {
+    /* ignore */
+  }
+  if (state.ws === ws) state.ws = null;
+  state.wsReady = false;
+  state.authed = false;
+  state.clientId = null;
+}
+
+function sendWsProbe(timeoutMs = 5000) {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  sendSignal({ type: 'ws_ping' });
+  if (!state.wsPongTimer) {
+    state.wsPongTimer = setTimeout(() => {
+      state.wsPongTimer = null;
+      if (state.ws !== ws) return;
+      if (ws.readyState !== WebSocket.OPEN) return;
+      showToast('Signaling connection went stale — reconnecting…', 'error', 3200);
+      if (state.inSession && (!state.ctrlDC || state.ctrlDC.readyState !== 'open')) {
+        endSession('Signaling timed out — reconnecting…', false);
+      }
+      clearWsTimers();
+      discardWs(ws);
+      const token = els.tokenInput ? els.tokenInput.value.trim() : '';
+      if (token && !isRateLimited()) {
+        connectToServer();
+      } else {
+        reconnectSignalingFallback('Signaling timed out — tap Reconnect');
+      }
+    }, timeoutMs);
+  }
+}
+
+function startWsHeartbeat() {
+  if (state.wsPingTimer) return;
+  state.wsPingTimer = setInterval(() => sendWsProbe(5000), 15000);
+}
+
+function startWebrtcConnectTimer() {
+  if (state.webrtcConnectTimer) {
+    clearTimeout(state.webrtcConnectTimer);
+    state.webrtcConnectTimer = null;
+  }
+  state.webrtcConnectTimer = setTimeout(() => {
+    state.webrtcConnectTimer = null;
+    if (!state.inSession) return;
+    const ctrlOpen = state.ctrlDC && state.ctrlDC.readyState === 'open';
+    if (!ctrlOpen && els.remoteVideo.videoWidth === 0) {
+      endSession('WebRTC connection timed out — tap Connect to retry', true);
+    }
+  }, 12000);
+}
+
 function connectToServer() {
   const token = els.tokenInput.value.trim();
   if (!token) {
@@ -244,7 +346,7 @@ function connectToServer() {
     return;
   }
 
-  if (typeof state.rateLimitedUntil === 'number' && Date.now() < state.rateLimitedUntil) {
+  if (isRateLimited()) {
     const waitSec = Math.ceil((state.rateLimitedUntil - Date.now()) / 1000);
     setConnectStatus(`Too many failed attempts — try again in ${waitSec}s`, 'err');
     resetConnectButton('Connect to Server');
@@ -274,6 +376,7 @@ function connectToServer() {
     }
     state.ws = null;
   }
+  clearWsTimers();
 
   state.authed = false;
   state.clientId = null;
@@ -296,6 +399,20 @@ function connectToServer() {
   }
   state.ws = ws;
 
+  if (state.wsConnectTimer) {
+    clearTimeout(state.wsConnectTimer);
+    state.wsConnectTimer = null;
+  }
+  state.wsConnectTimer = setTimeout(() => {
+    state.wsConnectTimer = null;
+    if (state.ws !== ws || state.authed) return;
+    clearWsTimers();
+    discardWs(ws);
+    resetConnectButton('Reconnect');
+    setConnectStatus('Signaling connection timed out — tap Reconnect', 'err');
+    showToast('Signaling connection timed out — tap Reconnect', 'error', 3200);
+  }, 8000);
+
   ws.onopen = () => {
     if (state.ws !== ws) return;
     state.wsReady = true;
@@ -308,6 +425,10 @@ function connectToServer() {
 
   ws.onmessage = (ev) => {
     if (state.ws !== ws) return;
+    if (state.wsPongTimer) {
+      clearTimeout(state.wsPongTimer);
+      state.wsPongTimer = null;
+    }
     handleSignal(ev.data);
   };
 
@@ -318,6 +439,7 @@ function connectToServer() {
 
   ws.onclose = (ev) => {
     if (state.ws !== ws) return;
+    clearWsTimers();
     state.ws = null;
     state.wsReady = false;
     state.authed = false;
@@ -357,6 +479,8 @@ function handleSignal(raw) {
     case 'auth_ok':
       state.authed = true;
       state.clientId = msg.clientId || null;
+      clearWsTimers();
+      startWsHeartbeat();
       els.btnConnect.disabled = false;
       els.btnConnect.classList.add('secondary');
       els.btnConnect.textContent = 'Connected · Reconnect';
@@ -404,6 +528,10 @@ function handleSignal(raw) {
 }
 
 function handleServerError(msg) {
+  if (state.wsConnectTimer) {
+    clearTimeout(state.wsConnectTimer);
+    state.wsConnectTimer = null;
+  }
   const code = msg.code || 'error';
   const text = msg.message || '';
   if (code === 'unauthorized') {
@@ -516,6 +644,7 @@ function connectToHost(host) {
     endSession('', true);
   }
   if (state.liveKeyboard) closeLiveKeyboard();
+  clearSessionConnectTimers();
 
   state.hostId = host.hostId;
   state.hostName = host.hostName || host.hostId;
@@ -562,6 +691,23 @@ function connectToHost(host) {
   if (!state.configLoaded) loadConfig();
   sendSignal({ type: 'connect', hostId: host.hostId });
 
+  state.offerTimeoutTimer = setTimeout(() => {
+    state.offerTimeoutTimer = null;
+    if (!state.inSession || state.hostId !== host.hostId || state.pc) return;
+    showToast('No response from host — reconnecting signaling…', 'error', 3200);
+    const ws = state.ws;
+    endSession('No response from host — reconnecting signaling…', false);
+    clearWsTimers();
+    if (ws) discardWs(ws);
+    const token = els.tokenInput ? els.tokenInput.value.trim() : '';
+    if (token && !isRateLimited()) {
+      connectToServer();
+    } else {
+      reconnectSignalingFallback('Signaling timed out — tap Reconnect');
+    }
+  }, 5000);
+  startWebrtcConnectTimer();
+
   setTimeout(() => {
     try {
       els.inputLayer.focus({ preventScroll: true });
@@ -585,6 +731,7 @@ function closePeer() {
   state.keyboardLocked = false;
   state.remoteAltTabActive = false;
   stopTimers();
+  clearSessionConnectTimers();
   resetFileTransferState();
 
   for (const dc of [mdc, cdc, fdc]) {
@@ -641,6 +788,7 @@ function endSession(reason, notifyServer = true) {
     sendSignal({ type: 'disconnect', hostId: state.hostId });
   }
   closePeer();
+  clearSessionConnectTimers();
   resetFileTransferState();
   clearStickyModifiers(false);
   closeLiveKeyboard();
@@ -706,6 +854,7 @@ function setupDataChannel(channel) {
     const onOpen = () => {
       if (opened || state.ctrlDC !== channel) return;
       opened = true;
+      clearSessionConnectTimers();
       sendControl({ t: 'ping', ts: Date.now() });
       startTimers();
       setHudConn('connected');
@@ -750,6 +899,10 @@ function scheduleInitialKfRequest(pc) {
 async function handleOffer(msg) {
   if (!state.inSession || msg.hostId !== state.hostId) return;
   if (typeof msg.sdp !== 'string') return;
+  if (state.offerTimeoutTimer) {
+    clearTimeout(state.offerTimeoutTimer);
+    state.offerTimeoutTimer = null;
+  }
 
   if (!state.configLoaded) {
     await loadConfig();
@@ -767,6 +920,7 @@ async function handleOffer(msg) {
   }
   state.pc = pc;
   state.pendingCandidates = [];
+  startWebrtcConnectTimer();
 
   pc.ontrack = (ev) => {
     if (state.pc !== pc) return;
@@ -815,6 +969,7 @@ async function handleOffer(msg) {
     if (state.pc !== pc) return;
     const st = pc.connectionState;
     setHudConn(st);
+    if (st === 'connected') clearSessionConnectTimers();
     if (st === 'failed') {
       showToast('Peer connection failed', 'error', 3500);
     }
@@ -3336,6 +3491,23 @@ function toggleTheme() {
   applyTheme(!isDarkTheme(), true);
 }
 
+function onAppResume() {
+  if (document.visibilityState === 'hidden') return;
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    sendWsProbe(2500);
+    return;
+  }
+  if (
+    !state.ws &&
+    !state.inSession &&
+    els.tokenInput &&
+    els.tokenInput.value.trim() &&
+    !isRateLimited()
+  ) {
+    connectToServer();
+  }
+}
+
 function wireEvents() {
   /* Theme */
   els.btnThemeConnect.addEventListener('click', () => {
@@ -3405,7 +3577,15 @@ function wireEvents() {
       sendControl({ t: 'reset' });
       clearStickyModifiers(false);
       pressedButtons.clear();
+    } else if (document.visibilityState === 'visible') {
+      onAppResume();
     }
+  });
+  window.addEventListener('pageshow', (ev) => {
+    if (ev && ev.persisted) onAppResume();
+  });
+  window.addEventListener('online', () => {
+    onAppResume();
   });
 
   /* HUD controls */
