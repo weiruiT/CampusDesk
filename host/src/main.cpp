@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -21,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -43,9 +45,11 @@ struct Options {
     int fps = 60;
     int bitrate = 4000;
     int monitor = 0;
+    int maxClients = 2;
     std::vector<std::string> stun;
     bool selfTest = false;
     bool verbose = false;
+    bool notify = true;
     bool insecureTls = false;
     std::string caCert;
 };
@@ -159,6 +163,53 @@ std::string wideToUtf8(const std::wstring& w) {
     return out;
 }
 
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::atomic<unsigned> g_notifyIconId{1};
+
+void copyWideTruncated(wchar_t* dst, size_t dstCount, const std::wstring& src) {
+    if (dstCount == 0) return;
+    wcsncpy_s(dst, dstCount, src.c_str(), _TRUNCATE);
+}
+
+// Shows a tray balloon notification on a detached short-lived thread so the
+// capture/encode loop never blocks on Shell_NotifyIconW.
+void showDesktopNotification(const std::wstring& title, const std::wstring& body, bool warning) {
+    try {
+        std::thread([title, body, warning]() {
+            HWND hwnd = CreateWindowExW(0, L"STATIC", L"CampusDeskNotify", 0, 0, 0, 0, 0,
+                                        HWND_MESSAGE, nullptr, nullptr, nullptr);
+            if (!hwnd) return;
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = hwnd;
+            nid.uID = g_notifyIconId.fetch_add(1, std::memory_order_relaxed);
+            nid.uFlags = NIF_ICON | NIF_INFO | NIF_TIP;
+            nid.hIcon = LoadIconW(nullptr, warning ? IDI_WARNING : IDI_INFORMATION);
+            if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+            copyWideTruncated(nid.szTip, sizeof(nid.szTip) / sizeof(nid.szTip[0]), L"CampusDesk");
+            copyWideTruncated(nid.szInfoTitle,
+                              sizeof(nid.szInfoTitle) / sizeof(nid.szInfoTitle[0]), title);
+            copyWideTruncated(nid.szInfo, sizeof(nid.szInfo) / sizeof(nid.szInfo[0]), body);
+            nid.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
+            Shell_NotifyIconW(NIM_ADD, &nid);
+            for (int i = 0; i < 60 && g_running.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            DestroyWindow(hwnd);
+        }).detach();
+    } catch (...) {
+    }
+}
+
 std::wstring getComputerNameW() {
     wchar_t buf[256];
     DWORD len = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
@@ -232,6 +283,8 @@ void printUsage(const char* exe) {
         "  --fps <n>          Target frame rate (default 60)\n"
         "  --bitrate <kbps>   Target bitrate in kbps (default 4000)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
+        "  --max-clients <n>  Maximum concurrent clients, 1-16 (default 2)\n"
+        "  --no-notify        Disable Windows desktop tray notifications\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
         "  --ca-cert <path>   PEM file with CA certificate to trust for wss://\n"
@@ -307,6 +360,11 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         } else if (arg == "--monitor") {
             if (!needValue()) return false;
             opt.monitor = std::atoi(value.c_str());
+        } else if (arg == "--max-clients") {
+            if (!needValue()) return false;
+            opt.maxClients = std::clamp(std::atoi(value.c_str()), 1, 16);
+        } else if (arg == "--no-notify") {
+            opt.notify = false;
         } else if (arg == "--stun") {
             if (!needValue()) return false;
             splitStun(value);
@@ -872,6 +930,7 @@ int main(int argc, char** argv) {
     if (!parseArgs(static_cast<int>(utf8Args.size()), utf8Argv.data(), opt)) {
         return 2;
     }
+    if (opt.selfTest) opt.notify = false;
 
     if (opt.verbose) {
         rtc::InitLogger(rtc::LogLevel::Verbose);
@@ -892,9 +951,9 @@ int main(int argc, char** argv) {
     }
 
     diagOpen("logs/host_diag.log");
-    diagWriteLine("START hostId=%s name=\"%s\" server=%s fps=%d bitrate=%d monitor=%d",
+    diagWriteLine("START hostId=%s name=\"%s\" server=%s fps=%d bitrate=%d monitor=%d maxClients=%d notify=%d",
                   opt.hostId.c_str(), opt.hostName.c_str(), opt.server.c_str(), opt.fps,
-                  opt.bitrate, opt.monitor);
+                  opt.bitrate, opt.monitor, opt.maxClients, opt.notify ? 1 : 0);
 
     // Shared state used across main thread and libdatachannel callback threads.
     std::mutex wsEventMutex;
@@ -972,6 +1031,8 @@ int main(int argc, char** argv) {
     if (qpcFreq.QuadPart <= 0) qpcFreq.QuadPart = 1;
 
     std::map<std::string, std::shared_ptr<RtcSession>> sessions;
+    std::unordered_map<std::string, std::string> clientIps;
+    std::unordered_map<std::string, bool> connectedNotified;
     int activeMonitor = opt.monitor;
     std::atomic<int> requestedMonitor{-1};
 
@@ -1052,19 +1113,41 @@ int main(int argc, char** argv) {
             kv.second->close();
         }
         sessions.clear();
+        clientIps.clear();
+        connectedNotified.clear();
         input.releaseAll();
     };
 
+    auto notifyDisconnected = [&](const std::string& clientId, const std::string& ip) {
+        auto nit = connectedNotified.find(clientId);
+        if (nit == connectedNotified.end()) return;
+        connectedNotified.erase(nit);
+        if (!opt.notify) return;
+        const std::string label = ip.empty() ? clientId : ip;
+        const std::wstring body = L"来源: " + utf8ToWide(label) + L"  当前在线: " +
+                                  std::to_wstring(sessions.size()) + L"/" +
+                                  std::to_wstring(opt.maxClients);
+        showDesktopNotification(L"CampusDesk — 远控设备已断开", body, false);
+    };
+
     auto purgeClosedSessions = [&]() {
+        std::vector<std::pair<std::string, std::string>> closedClients;
         for (auto it = sessions.begin(); it != sessions.end();) {
             if (it->second->isClosed()) {
                 logLine("client %s session closed", it->first.c_str());
                 it->second->close();
+                auto ipIt = clientIps.find(it->first);
+                closedClients.emplace_back(it->first,
+                                           ipIt != clientIps.end() ? ipIt->second : std::string());
+                clientIps.erase(it->first);
                 it = sessions.erase(it);
                 input.releaseAll();
             } else {
                 ++it;
             }
+        }
+        for (const auto& c : closedClients) {
+            notifyDisconnected(c.first, c.second);
         }
     };
 
@@ -1115,6 +1198,30 @@ int main(int argc, char** argv) {
                 logLine("signaling: client_connect without clientId");
                 return;
             }
+            const std::string clientIp = j.value("clientIp", std::string());
+            const std::string clientLabel = clientIp.empty() ? clientId : clientIp;
+            purgeClosedSessions();
+            size_t activeCount = 0;
+            for (const auto& kv : sessions) {
+                if (kv.first != clientId && !kv.second->isClosed()) ++activeCount;
+            }
+            if (activeCount >= static_cast<size_t>(opt.maxClients)) {
+                logLine("rejecting client %s (ip=%s): max_clients_reached (%zu/%d)",
+                        clientId.c_str(), clientIp.c_str(), activeCount, opt.maxClients);
+                diagWriteLine("rejecting client %s (ip=%s): max_clients_reached (%zu/%d)",
+                              clientId.c_str(), clientIp.c_str(), activeCount, opt.maxClients);
+                queueSignal(nlohmann::json{{"type", "disconnect"},
+                                           {"clientId", clientId},
+                                           {"reason", "max_clients_reached"}});
+                if (opt.notify) {
+                    const std::wstring body =
+                        L"来源: " + utf8ToWide(clientLabel) + L"  当前在线: " +
+                        std::to_wstring(activeCount) + L"/" +
+                        std::to_wstring(opt.maxClients) + L" (已拒绝)";
+                    showDesktopNotification(L"CampusDesk — 已拒绝超限连接", body, true);
+                }
+                return;
+            }
             const bool hadNoSessions = sessions.empty();
             auto existing = sessions.find(clientId);
             if (existing != sessions.end()) {
@@ -1122,6 +1229,7 @@ int main(int argc, char** argv) {
                 sessions.erase(existing);
                 input.releaseAll();
             }
+            clientIps[clientId] = clientIp;
             auto session = std::make_shared<RtcSession>(clientId, opt.stun,
                                                         buildCallbacks(clientId), opt.verbose);
             session->setMeta(capture.width(), capture.height(), activeMonitor,
@@ -1130,10 +1238,12 @@ int main(int argc, char** argv) {
             if (hadNoSessions) {
                 lastKeyframeSentAt = Clock::time_point{};
             }
-            logLine("signaling: client %s connecting, creating offer", clientId.c_str());
+            logLine("signaling: client %s connecting (ip=%s), creating offer", clientId.c_str(),
+                    clientIp.c_str());
             if (!session->start()) {
                 logLine("failed to start WebRTC session for %s", clientId.c_str());
                 sessions.erase(clientId);
+                clientIps.erase(clientId);
             }
         } else if (type == "answer") {
             const std::string clientId = j.value("clientId", std::string());
@@ -1162,7 +1272,11 @@ int main(int argc, char** argv) {
                 logLine("signaling: client %s disconnected", clientId.c_str());
                 it->second->close();
                 sessions.erase(it);
+                auto ipIt = clientIps.find(clientId);
+                const std::string ip = ipIt != clientIps.end() ? ipIt->second : std::string();
+                clientIps.erase(clientId);
                 input.releaseAll();
+                notifyDisconnected(clientId, ip);
             }
         } else if (type == "ws_ping") {
             queueSignal(nlohmann::json{{"type", "ws_pong"}});
@@ -1497,9 +1611,9 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    logLine("host ready: hostId=%s name=\"%s\" server=%s selfStun=%zu token=%s",
+    logLine("host ready: hostId=%s name=\"%s\" server=%s selfStun=%zu token=%s maxClients=%d notify=%d",
             opt.hostId.c_str(), opt.hostName.c_str(), opt.server.c_str(), opt.stun.size(),
-            opt.token.empty() ? "<empty>" : "<set>");
+            opt.token.empty() ? "<empty>" : "<set>", opt.maxClients, opt.notify ? 1 : 0);
 
     const auto frameInterval = std::chrono::microseconds(1000000 / std::max(1, opt.fps));
     Clock::time_point nextFrameDeadline{};
@@ -1516,6 +1630,20 @@ int main(int argc, char** argv) {
         processWsEvents();
         flushSignals();
         purgeClosedSessions();
+        // Notify once per client when its video track becomes open.
+        for (auto& kv : sessions) {
+            if (kv.second->isClosed() || !kv.second->isVideoOpen()) continue;
+            if (connectedNotified.count(kv.first)) continue;
+            connectedNotified[kv.first] = true;
+            if (!opt.notify) continue;
+            auto ipIt = clientIps.find(kv.first);
+            const std::string label =
+                (ipIt != clientIps.end() && !ipIt->second.empty()) ? ipIt->second : kv.first;
+            const std::wstring body = L"来源: " + utf8ToWide(label) + L"  当前在线: " +
+                                      std::to_wstring(sessions.size()) + L"/" +
+                                      std::to_wstring(opt.maxClients);
+            showDesktopNotification(L"CampusDesk — 远控设备已连入", body, false);
+        }
         checkResync();
 
         // Live monitor switch requested by a client over the control DataChannel.

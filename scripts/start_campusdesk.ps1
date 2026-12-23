@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     CampusDesk one-click launcher for Windows (PowerShell 5.1+).
@@ -10,7 +10,17 @@
     iPad Safari. Press Ctrl+C to stop both child processes cleanly.
 
 .PARAMETER Token
-    Shared auth token (default: campusdesk).
+    Shared auth token. When omitted, a persistent strong token is loaded from
+    logs\.campusdesk_token (auto-generated on first run).
+
+.PARAMETER ResetToken
+    Regenerate the stored strong token in logs\.campusdesk_token.
+
+.PARAMETER MaxClients
+    Maximum concurrent clients passed to the C++ host (1-16, default 2).
+
+.PARAMETER NoQr
+    Skip rendering the terminal Unicode QR code for the pairing URL.
 
 .PARAMETER Port
     Listening port for the web + signaling server (default: 8080, HTTPS often 8443).
@@ -45,13 +55,16 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Token = "campusdesk",
+    [string]$Token = "",
     [int]$Port = 8080,
     [switch]$Https,
     [int]$Fps = 60,
     [int]$Bitrate = 4000,
     [int]$Monitor = 0,
+    [int]$MaxClients = 2,
     [string]$Stun = "",
+    [switch]$ResetToken,
+    [switch]$NoQr,
     [switch]$ServerOnly
 )
 
@@ -181,6 +194,10 @@ if ($Bitrate -lt 100) {
     Write-Host ("[ERROR] Invalid -Bitrate {0} (expected >= 100 kbps)." -f $Bitrate) -ForegroundColor Red
     exit 1
 }
+if ($MaxClients -lt 1 -or $MaxClients -gt 16) {
+    Write-Host ("[ERROR] Invalid -MaxClients {0} (expected 1..16)." -f $MaxClients) -ForegroundColor Red
+    exit 1
+}
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
@@ -189,6 +206,75 @@ $GenCertScript = Join-Path $Root "server\gen_cert.py"
 $HostExe = Join-Path $Root "host\build\campusdesk_host.exe"
 $CertPath = Join-Path $Root "server\cert.pem"
 $KeyPath = Join-Path $Root "server\key.pem"
+$LogsDir = Join-Path $Root "logs"
+$TokenFile = Join-Path $LogsDir ".campusdesk_token"
+
+function New-StrongToken {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] 24
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    return ([Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_').TrimEnd('='))
+}
+
+function Resolve-AuthToken {
+    param([string]$ExplicitToken, [switch]$Reset, [string]$FilePath)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitToken)) {
+        return [PSCustomObject]@{ Token = $ExplicitToken.Trim(); Source = "cli override" }
+    }
+    $dir = Split-Path -Parent $FilePath
+    if (-not (Test-Path -LiteralPath $dir)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+    if (-not $Reset -and (Test-Path -LiteralPath $FilePath)) {
+        try {
+            $saved = ([System.IO.File]::ReadAllText($FilePath)).Trim()
+        } catch {
+            $saved = ""
+        }
+        if (-not [string]::IsNullOrWhiteSpace($saved)) {
+            return [PSCustomObject]@{ Token = $saved; Source = "saved (logs\.campusdesk_token)" }
+        }
+    }
+    $newToken = New-StrongToken
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($FilePath, $newToken, $utf8NoBom)
+    return [PSCustomObject]@{ Token = $newToken; Source = "auto-generated (saved to logs\.campusdesk_token)" }
+}
+
+function Get-BestLanIPv4 {
+    param($Records)
+    $v4 = @($Records | Where-Object { $_.Version -eq 4 })
+    if ($v4.Count -eq 0) { return "localhost" }
+    $scored = @()
+    $idx = 0
+    foreach ($rec in $v4) {
+        $ip = [string]$rec.IP
+        $alias = [string]$rec.Alias
+        $score = 0
+        if ($ip -like "198.18.*") { $score -= 100 }
+        if ($ip -like "172.31.*") { $score -= 100 }
+        if ($ip -like "100.*") { $score -= 100 }
+        if ($alias -match "(?i)virtual|vethernet|hyper-v|vmware|virtualbox|wsl|docker|mihomo|clash|tailscale|zerotier|loopback|teredo|isatap") { $score -= 50 }
+        if ($alias -match "(?i)ethernet|wi-fi|wlan|wireless") { $score += 20 }
+        if ($ip -like "114.214.*" -or $ip -like "210.45.*") { $score += 10 }
+        elseif ($ip -like "192.168.*" -or $ip -like "10.*") { $score += 5 }
+        elseif ($ip -like "172.16.*" -or $ip -like "172.17.*" -or $ip -like "172.18.*" -or $ip -like "172.19.*" -or
+                $ip -like "172.2*.*" -or $ip -like "172.30.*" -or $ip -like "172.3[2-9].*") { $score += 2 }
+        $scored += [PSCustomObject]@{ IP = $ip; Score = $score; Index = $idx }
+        $idx++
+    }
+    $best = $scored | Sort-Object -Property @{ Expression = "Score"; Descending = $true }, @{ Expression = "Index"; Descending = $false } | Select-Object -First 1
+    if ($null -eq $best) { return "localhost" }
+    return $best.IP
+}
+
+$tokenInfo = Resolve-AuthToken -ExplicitToken $Token -Reset:$ResetToken -FilePath $TokenFile
+$Token = $tokenInfo.Token
+$tokenSource = $tokenInfo.Source
 
 if (-not (Test-Path -LiteralPath $Python)) {
     Write-Host ("[ERROR] Python virtual environment not found: {0}" -f $Python) -ForegroundColor Red
@@ -257,7 +343,8 @@ if (-not $ServerOnly) {
         "--token", $Token,
         "--fps", [string]$Fps,
         "--bitrate", [string]$Bitrate,
-        "--monitor", [string]$Monitor
+        "--monitor", [string]$Monitor,
+        "--max-clients", [string]$MaxClients
     )
     if ($hasStun) {
         $hostArgs += @("--stun", $Stun)
@@ -276,7 +363,8 @@ Write-Host $line -ForegroundColor Cyan
 Write-Host " CampusDesk Launcher" -ForegroundColor Cyan
 Write-Host $line -ForegroundColor Cyan
 Write-Host (" Root        : {0}" -f $Root)
-Write-Host (" Token       : {0}" -f $Token)
+Write-Host (" Token       : {0}  [{1}]" -f $Token, $tokenSource)
+Write-Host (" Max clients : {0}" -f $MaxClients)
 Write-Host (" Listen port : {0}  ({1})" -f $Port, $webScheme.ToUpper())
 Write-Host (" Web scheme  : {0}" -f $webScheme)
 if ($Https) {
@@ -300,6 +388,10 @@ Write-Host ("-" * 64) -ForegroundColor DarkGray
 Write-Host " Open on Windows browser / iPad Safari (same campus LAN):" -ForegroundColor Green
 Write-Host ("   Local  : {0}://localhost:{1}/" -f $webScheme, $Port)
 $lanRecords = Get-LanAddressRecords
+$bestLanIp = Get-BestLanIPv4 -Records $lanRecords
+$pairingUrl = "{0}://{1}:{2}/#token={3}" -f $webScheme, $bestLanIp, $Port, $Token
+Write-Host " One-tap pairing URL (auto-saves token & clears URL bar):" -ForegroundColor Green
+Write-Host ("   {0}" -f $pairingUrl) -ForegroundColor Green
 if ($lanRecords.Count -eq 0) {
     Write-Host "   (no LAN IPv4/IPv6 address detected; check network adapters)" -ForegroundColor Yellow
 }
@@ -312,6 +404,36 @@ foreach ($rec in $lanRecords) {
 }
 if ($Https) {
     Write-Host "   iPads need to trust server\cert.pem once (see README.md)." -ForegroundColor DarkYellow
+}
+if (-not $NoQr) {
+    Write-Host ""
+    Write-Host (" Pairing QR ({0}):" -f $bestLanIp) -ForegroundColor Green
+    $qrCode = "import sys`ntry:`n    import segno`n    segno.make(sys.argv[1]).terminal(compact=True)`nexcept Exception as e:`n    print('[CampusDesk] QR unavailable (%s). Install segno: pip install segno' % e)"
+    $prevQrIo = $env:PYTHONIOENCODING
+    try {
+        $prevConsoleOut = [Console]::OutputEncoding
+    } catch {
+        $prevConsoleOut = $null
+    }
+    try {
+        try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+        $env:PYTHONIOENCODING = "utf-8"
+        & $Python -c $qrCode $pairingUrl
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
+        }
+    } catch {
+        Write-Host "[CampusDesk] QR unavailable (segno not installed?). Install it: .\.venv\Scripts\python.exe -m pip install segno" -ForegroundColor DarkYellow
+    } finally {
+        if ($null -eq $prevQrIo) {
+            Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHONIOENCODING = $prevQrIo
+        }
+        if ($null -ne $prevConsoleOut) {
+            try { [Console]::OutputEncoding = $prevConsoleOut } catch { }
+        }
+    }
 }
 Write-Host $line -ForegroundColor Cyan
 Write-Host ""

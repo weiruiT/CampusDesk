@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -36,16 +37,70 @@ class Conn:
     screen: dict[str, Any] = field(default_factory=dict)
 
 
+def _client_ip(ws: WebSocket) -> str:
+    return getattr(getattr(ws, "client", None), "host", None) or "unknown"
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+class AuthRateLimiter:
+    def __init__(self, max_failures: int = 5, lockout_seconds: int = 300):
+        self.max_auth_failures = max_failures
+        self.lockout_seconds = lockout_seconds
+        self._failures: dict[str, int] = {}
+        self._lockouts: dict[str, float] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [ip for ip, until in self._lockouts.items() if until <= now]
+        for ip in expired:
+            del self._lockouts[ip]
+
+    def retry_after(self, ip: str) -> int:
+        now = time.monotonic()
+        self._prune(now)
+        until = self._lockouts.get(ip)
+        if until is None:
+            return 0
+        remaining = until - now
+        return max(1, int(remaining)) if remaining > 0 else 0
+
+    def record_failure(self, ip: str) -> int:
+        wait = self.retry_after(ip)
+        if wait > 0:
+            return wait
+        count = self._failures.get(ip, 0) + 1
+        if count >= self.max_auth_failures:
+            self._failures.pop(ip, None)
+            self._lockouts[ip] = time.monotonic() + self.lockout_seconds
+            return self.lockout_seconds
+        self._failures[ip] = count
+        return 0
+
+    def record_success(self, ip: str) -> None:
+        self._failures.pop(ip, None)
+        self._lockouts.pop(ip, None)
+
+
 class SignalingHub:
     def __init__(
         self,
         token: str,
         ice_servers: list[dict[str, Any]] | None = None,
         telemetry_path: Path | str | None = None,
+        rate_limiter: AuthRateLimiter | None = None,
     ):
         self.token = token
         self.ice_servers = ice_servers or []
         self.telemetry_path = Path(telemetry_path) if telemetry_path else TELEMETRY_LOG
+        self.rate_limiter = rate_limiter or AuthRateLimiter()
         self.hosts: dict[str, Conn] = {}
         self.clients: dict[str, Conn] = {}
         self.host_clients: dict[str, set[str]] = {}
@@ -54,9 +109,7 @@ class SignalingHub:
     # ---------- helpers ----------
 
     def check_token(self, value: Any) -> bool:
-        if not isinstance(value, str):
-            return False
-        return hmac.compare_digest(value.encode("utf-8"), self.token.encode("utf-8"))
+        return isinstance(value, str) and hmac.compare_digest(value, self.token)
 
     def host_list_payload(self) -> list[dict[str, Any]]:
         return [
@@ -84,6 +137,42 @@ class SignalingHub:
             await ws.send_json({"type": "error", "code": code, "message": message})
         except Exception:
             pass
+
+    async def send_rate_limited(self, ws: WebSocket, retry_after: int) -> None:
+        try:
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "code": "rate_limited",
+                    "message": f"Too many failed authentication attempts; retry in {retry_after}s",
+                    "retryAfter": retry_after,
+                }
+            )
+        except Exception:
+            pass
+        try:
+            await ws.close(code=4429)
+        except Exception:
+            pass
+
+    async def _check_auth(self, ws: WebSocket, msg: dict[str, Any]) -> bool:
+        ip = _client_ip(ws)
+        if wait := self.rate_limiter.retry_after(ip):
+            await self.send_rate_limited(ws, wait)
+            return False
+        if not self.check_token(msg.get("token")):
+            locked = self.rate_limiter.record_failure(ip)
+            if locked > 0:
+                await self.send_rate_limited(ws, locked)
+            else:
+                await self.send_error(ws, "unauthorized", "Invalid token")
+                try:
+                    await ws.close(code=4003)
+                except Exception:
+                    pass
+            return False
+        self.rate_limiter.record_success(ip)
+        return True
 
     async def broadcast_host_list(self) -> None:
         payload = {"type": "host_list", "hosts": self.host_list_payload()}
@@ -115,9 +204,7 @@ class SignalingHub:
     # ---------- message handlers ----------
 
     async def handle_register(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
-        if not self.check_token(msg.get("token")):
-            await self.send_error(ws, "unauthorized", "Invalid token")
-            await ws.close(code=4003)
+        if not await self._check_auth(ws, msg):
             return False
 
         host_id = msg.get("hostId")
@@ -155,9 +242,7 @@ class SignalingHub:
         return True
 
     async def handle_auth(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
-        if not self.check_token(msg.get("token")):
-            await self.send_error(ws, "unauthorized", "Invalid token")
-            await ws.close(code=4003)
+        if not await self._check_auth(ws, msg):
             return False
 
         client_id = f"c-{uuid.uuid4()}"
@@ -185,7 +270,14 @@ class SignalingHub:
         assert conn.conn_id is not None
         self.host_clients.setdefault(host_id, set()).add(conn.conn_id)
         self.client_hosts.setdefault(conn.conn_id, set()).add(host_id)
-        await self.safe_send(host, {"type": "client_connect", "clientId": conn.conn_id})
+        await self.safe_send(
+            host,
+            {
+                "type": "client_connect",
+                "clientId": conn.conn_id,
+                "clientIp": _client_ip(conn.ws),
+            },
+        )
 
     async def handle_offer(self, conn: Conn, msg: dict[str, Any]) -> None:
         target_id = msg.get("targetId")
@@ -314,11 +406,20 @@ def create_app(
     web_dir: Path | str | None = None,
     ice_servers: list[dict[str, Any]] | None = None,
     telemetry_path: Path | str | None = None,
+    max_auth_failures: int | None = None,
+    lockout_seconds: int | None = None,
 ) -> FastAPI:
+    if max_auth_failures is None:
+        max_auth_failures = _env_int("CAMPUSDESK_MAX_AUTH_FAILURES", 5)
+    if lockout_seconds is None:
+        lockout_seconds = _env_int("CAMPUSDESK_LOCKOUT_SECONDS", 300)
     hub = SignalingHub(
         token=token or os.environ.get("CAMPUSDESK_TOKEN") or DEFAULT_TOKEN,
         ice_servers=ice_servers if ice_servers is not None else [],
         telemetry_path=telemetry_path,
+        rate_limiter=AuthRateLimiter(
+            max_failures=max_auth_failures, lockout_seconds=lockout_seconds
+        ),
     )
 
     app = FastAPI(title="CampusDesk", docs_url=None, redoc_url=None, openapi_url=None)
@@ -411,10 +512,22 @@ def create_app(
                         # Host-side voluntary disconnect of client session
                         target_id = msg.get("clientId") or msg.get("targetId")
                         if isinstance(target_id, str):
-                            await hub.safe_send(
-                                hub.clients.get(target_id),
-                                {"type": "host_disconnect", "hostId": conn.conn_id},
-                            )
+                            reason = msg.get("reason")
+                            peers = hub.host_clients.get(conn.conn_id)
+                            if peers is not None:
+                                peers.discard(target_id)
+                            linked = hub.client_hosts.get(target_id)
+                            if linked is not None:
+                                linked.discard(conn.conn_id)
+                                if not linked:
+                                    hub.client_hosts.pop(target_id, None)
+                            payload: dict[str, Any] = {
+                                "type": "host_disconnect",
+                                "hostId": conn.conn_id,
+                            }
+                            if isinstance(reason, str) and reason:
+                                payload["reason"] = reason
+                            await hub.safe_send(hub.clients.get(target_id), payload)
                     else:
                         await hub.send_error(
                             ws, "invalid_message", f"Unsupported type '{mtype}'"

@@ -286,7 +286,9 @@ def test_full_webrtc_signaling_flow(client):
         # 1. connect -> client_connect
         cws.send_json({"type": "connect", "hostId": "workstation-1"})
         cc = hws.receive_json()
-        assert cc == {"type": "client_connect", "clientId": client_id}
+        assert cc["type"] == "client_connect"
+        assert cc["clientId"] == client_id
+        assert isinstance(cc["clientIp"], str) and cc["clientIp"]
 
         # 2. host offer -> client
         hws.send_json({"type": "offer", "targetId": client_id, "sdp": "v=0\r\nOFFER"})
@@ -349,10 +351,10 @@ def test_unexpected_client_disconnect_notifies_host(client):
             auth = auth_client(cws)
             client_id = auth["clientId"]
             cws.send_json({"type": "connect", "hostId": "workstation-1"})
-            assert hws.receive_json() == {
-                "type": "client_connect",
-                "clientId": client_id,
-            }
+            cc = hws.receive_json()
+            assert cc["type"] == "client_connect"
+            assert cc["clientId"] == client_id
+            assert isinstance(cc["clientIp"], str) and cc["clientIp"]
         # client WS closed abruptly
         msg = hws.receive_json()
         assert msg == {"type": "client_disconnect", "clientId": client_id}
@@ -367,8 +369,11 @@ def test_client_connected_to_multiple_hosts_disconnect_notifies_all(client):
             cid = auth["clientId"]
             cws.send_json({"type": "connect", "hostId": "host-a"})
             cws.send_json({"type": "connect", "hostId": "host-b"})
-            assert h1.receive_json() == {"type": "client_connect", "clientId": cid}
-            assert h2.receive_json() == {"type": "client_connect", "clientId": cid}
+            for h in (h1, h2):
+                cc = h.receive_json()
+                assert cc["type"] == "client_connect"
+                assert cc["clientId"] == cid
+                assert isinstance(cc["clientIp"], str) and cc["clientIp"]
         assert h1.receive_json() == {"type": "client_disconnect", "clientId": cid}
         assert h2.receive_json() == {"type": "client_disconnect", "clientId": cid}
 
@@ -414,3 +419,86 @@ def test_ws_ping_pong_authenticated(client):
 
 def test_default_token():
     assert DEFAULT_TOKEN == "campusdesk"
+
+
+# ---------------------------------------------------------------------------
+# Authentication rate limiting
+# ---------------------------------------------------------------------------
+
+
+def _expect_auth_error(client, token: str, code: str) -> dict:
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json(auth_msg(token=token))
+        msg = ws.receive_json()
+        assert msg["type"] == "error"
+        assert msg["code"] == code
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+        assert exc.value.code == (4429 if code == "rate_limited" else 4003)
+        return msg
+
+
+def test_auth_rate_limit_locks_after_5_failures(client):
+    for _ in range(4):
+        _expect_auth_error(client, "bad-token", "unauthorized")
+
+    fifth = _expect_auth_error(client, "bad-token", "rate_limited")
+    assert fifth["retryAfter"] > 0
+
+    sixth = _expect_auth_error(client, TOKEN, "rate_limited")
+    assert sixth["retryAfter"] > 0
+
+
+def test_auth_success_resets_failure_counter(client):
+    for _ in range(3):
+        _expect_auth_error(client, "bad-token", "unauthorized")
+
+    with client.websocket_connect("/ws") as ws:
+        msg = auth_client(ws)
+        assert msg["type"] == "auth_ok"
+        assert msg["clientId"].startswith("c-")
+
+    for _ in range(4):
+        _expect_auth_error(client, "bad-token", "unauthorized")
+
+    fifth = _expect_auth_error(client, "bad-token", "rate_limited")
+    assert fifth["retryAfter"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Client IP forwarding & host-side disconnect reason
+# ---------------------------------------------------------------------------
+
+
+def test_connect_forwards_client_ip_and_host_disconnect_reason(client, app):
+    with client.websocket_connect("/ws") as cws, client.websocket_connect("/ws") as hws:
+        auth = auth_client(cws)
+        cid = auth["clientId"]
+        register_host(hws)
+        assert cws.receive_json()["type"] == "host_list"
+
+        cws.send_json({"type": "connect", "hostId": "workstation-1"})
+        cc = hws.receive_json()
+        assert cc == {
+            "type": "client_connect",
+            "clientId": cid,
+            "clientIp": "testclient",
+        }
+
+        hws.send_json(
+            {
+                "type": "disconnect",
+                "clientId": cid,
+                "reason": "max_clients_reached",
+            }
+        )
+        dc = cws.receive_json()
+        assert dc == {
+            "type": "host_disconnect",
+            "hostId": "workstation-1",
+            "reason": "max_clients_reached",
+        }
+
+        hub = app.state.hub
+        assert cid not in hub.host_clients.get("workstation-1", set())
+        assert "workstation-1" not in hub.client_hosts.get(cid, set())

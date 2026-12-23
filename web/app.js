@@ -216,6 +216,13 @@ function connectToServer() {
     return;
   }
 
+  if (typeof state.rateLimitedUntil === 'number' && Date.now() < state.rateLimitedUntil) {
+    const waitSec = Math.ceil((state.rateLimitedUntil - Date.now()) / 1000);
+    setConnectStatus(`Too many failed attempts — try again in ${waitSec}s`, 'err');
+    resetConnectButton('Connect to Server');
+    return;
+  }
+
   state.token = token;
   try {
     if (els.saveToken.checked) {
@@ -281,7 +288,7 @@ function connectToServer() {
     setConnectStatus('Signaling connection error', 'err');
   };
 
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
     if (state.ws !== ws) return;
     state.ws = null;
     state.wsReady = false;
@@ -291,7 +298,14 @@ function connectToServer() {
     if (state.inSession) {
       endSession('Signaling connection closed', false);
     }
-    setConnectStatus('Signaling disconnected — reconnect to continue', 'err');
+    const rateLimited =
+      (ev && ev.code === 4429) ||
+      (typeof state.rateLimitedUntil === 'number' && Date.now() < state.rateLimitedUntil);
+    if (rateLimited) {
+      setConnectStatus('Too many failed attempts — please wait', 'err');
+    } else {
+      setConnectStatus('Signaling disconnected — reconnect to continue', 'err');
+    }
     updateHosts([]);
   };
 }
@@ -339,8 +353,13 @@ function handleSignal(raw) {
       break;
 
     case 'host_disconnect':
-      if (state.inSession && msg.hostId === state.hostId) {
-        endSession('Host closed the session', false);
+      if (state.inSession && (!msg.hostId || msg.hostId === state.hostId)) {
+        if (msg.reason === 'max_clients_reached') {
+          endSession('Host is full (max concurrent devices reached)', false);
+          showToast('Host is full (max concurrent devices reached)', 'error', 3600);
+        } else {
+          endSession('Host closed the session', false);
+        }
       }
       break;
 
@@ -366,6 +385,28 @@ function handleServerError(msg) {
     resetConnectButton('Connect to Server');
     updateHosts([]);
     setConnectStatus('Unauthorized — invalid token', 'err');
+  } else if (code === 'rate_limited') {
+    const retryAfter = Math.max(1, Number(msg.retryAfter || msg.retry_after) || 10);
+    state.authed = false;
+    state.clientId = null;
+    state.hosts = [];
+    state.rateLimitedUntil = Date.now() + retryAfter * 1000;
+    if (state.ws) {
+      const ws = state.ws;
+      state.ws = null;
+      try {
+        ws.onclose = null;
+        ws.onmessage = null;
+        ws.close(4429, 'rate_limited');
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    resetConnectButton('Connect to Server');
+    updateHosts([]);
+    setConnectStatus(text || 'Too many failed attempts — please wait', 'err');
+    showToast(text || 'Too many failed attempts — please wait', 'error', 3600);
+    return;
   }
   showToast(`${code}: ${text || 'server error'}`, 'error', 3200);
 }
@@ -2722,6 +2763,56 @@ function toggleFullscreen() {
   }
 }
 
+function consumePairingHash() {
+  let hash = '';
+  try {
+    hash = window.location.hash || '';
+  } catch (err) {
+    return false;
+  }
+  if (!hash || hash.length < 2) return false;
+  const raw = hash[0] === '#' ? hash.slice(1) : hash;
+  if (!raw) return false;
+
+  let hashToken = '';
+  try {
+    const params = new URLSearchParams(raw);
+    hashToken = (params.get('token') || '').trim();
+  } catch (err) {
+    hashToken = '';
+  }
+  if (!hashToken) {
+    const fallback = /(?:^|&)token=([^&]+)/.exec(raw);
+    if (fallback) {
+      try {
+        hashToken = decodeURIComponent(fallback[1].replace(/\+/g, ' ')).trim();
+      } catch (err) {
+        hashToken = fallback[1].trim();
+      }
+    }
+  }
+  if (!hashToken) return false;
+
+  els.tokenInput.value = hashToken;
+  els.saveToken.checked = true;
+  try {
+    localStorage.setItem('campusdesk.token', hashToken);
+    localStorage.setItem('campusdesk.saveToken', '1');
+  } catch (err) {
+    /* storage may be unavailable in private mode */
+  }
+  try {
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search
+    );
+  } catch (err) {
+    /* history may be unavailable */
+  }
+  return true;
+}
+
 function init() {
   let savedTokenLoaded = false;
   try {
@@ -2738,17 +2829,28 @@ function init() {
     /* storage unavailable */
   }
 
+  const pairedFromHash = consumePairingHash();
+
   state.touchMode = TOUCH_DEVICE ? 'trackpad' : 'direct';
   state.iceServers = [];
   initTheme();
   updateHud();
   renderHosts();
   setConnectStatus(
-    savedTokenLoaded ? 'Saved token loaded — tap Connect to Server' : 'Not connected',
-    'off'
+    pairedFromHash
+      ? 'Paired — connecting…'
+      : savedTokenLoaded
+        ? 'Saved token loaded — tap Connect to Server'
+        : 'Not connected',
+    pairedFromHash ? 'warn' : 'off'
   );
   wireEvents();
   loadConfig();
+
+  if (pairedFromHash) {
+    showToast('Paired token saved — connecting…', 'ok', 2400);
+    connectToServer();
+  }
 
   if (els.liveKeyInput) els.liveKeyInput.value = LIVE_SENTINEL;
 
