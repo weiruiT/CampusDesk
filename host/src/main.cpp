@@ -42,6 +42,7 @@ struct Options {
     int monitor = 0;
     std::vector<std::string> stun;
     bool selfTest = false;
+    bool verbose = false;
     bool insecureTls = false;
     std::string caCert;
 };
@@ -161,6 +162,7 @@ void printUsage(const char* exe) {
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
         "  --ca-cert <path>   PEM file with CA certificate to trust for wss://\n"
         "  --self-test        Run offline capture/encoder/keymap diagnostics (1.5s)\n"
+        "  --verbose          Enable verbose libdatachannel/DTLS logging\n"
         "  --help             Show this help\n",
         exe);
 }
@@ -208,6 +210,8 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             std::exit(0);
         } else if (arg == "--self-test") {
             opt.selfTest = true;
+        } else if (arg == "--verbose") {
+            opt.verbose = true;
         } else if (arg == "--server") {
             if (!needValue()) return false;
             opt.server = value;
@@ -720,6 +724,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (opt.verbose) {
+        rtc::InitLogger(rtc::LogLevel::Verbose);
+    }
+
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool coInit = SUCCEEDED(coHr);
     const bool coInitChangedMode = (coHr == RPC_E_CHANGED_MODE);
@@ -949,7 +957,7 @@ int main(int argc, char** argv) {
                 input.releaseAll();
             }
             auto session = std::make_shared<RtcSession>(clientId, opt.stun,
-                                                        buildCallbacks(clientId));
+                                                        buildCallbacks(clientId), opt.verbose);
             session->setMeta(capture.width(), capture.height(), activeMonitor,
                              buildMonitorMetas());
             sessions[clientId] = session;

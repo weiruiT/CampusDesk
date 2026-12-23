@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <utility>
@@ -58,12 +59,46 @@ std::string dumpJson(const nlohmann::json& j) {
 constexpr const char* kH264Fmtp =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 
+const char* stateName(rtc::PeerConnection::State state) {
+    switch (state) {
+        case rtc::PeerConnection::State::New: return "New";
+        case rtc::PeerConnection::State::Connecting: return "Connecting";
+        case rtc::PeerConnection::State::Connected: return "Connected";
+        case rtc::PeerConnection::State::Disconnected: return "Disconnected";
+        case rtc::PeerConnection::State::Failed: return "Failed";
+        case rtc::PeerConnection::State::Closed: return "Closed";
+    }
+    return "Unknown";
+}
+
+const char* iceStateName(rtc::PeerConnection::IceState state) {
+    switch (state) {
+        case rtc::PeerConnection::IceState::New: return "New";
+        case rtc::PeerConnection::IceState::Checking: return "Checking";
+        case rtc::PeerConnection::IceState::Connected: return "Connected";
+        case rtc::PeerConnection::IceState::Completed: return "Completed";
+        case rtc::PeerConnection::IceState::Failed: return "Failed";
+        case rtc::PeerConnection::IceState::Disconnected: return "Disconnected";
+        case rtc::PeerConnection::IceState::Closed: return "Closed";
+    }
+    return "Unknown";
+}
+
+const char* gatheringStateName(rtc::PeerConnection::GatheringState state) {
+    switch (state) {
+        case rtc::PeerConnection::GatheringState::New: return "New";
+        case rtc::PeerConnection::GatheringState::InProgress: return "InProgress";
+        case rtc::PeerConnection::GatheringState::Complete: return "Complete";
+    }
+    return "Unknown";
+}
+
 } // namespace
 
 RtcSession::RtcSession(std::string clientId, std::vector<std::string> iceServers,
-                       Callbacks callbacks)
+                       Callbacks callbacks, bool verbose)
     : m_clientId(std::move(clientId)), m_iceServers(std::move(iceServers)),
-      m_callbacks(std::move(callbacks)) {}
+      m_callbacks(std::move(callbacks)), m_verbose(verbose) {}
 
 RtcSession::~RtcSession() {
     m_closing.store(true);
@@ -105,15 +140,37 @@ bool RtcSession::start() {
         auto pc = std::make_shared<rtc::PeerConnection>(config);
 
         pc->onStateChange([this](rtc::PeerConnection::State state) {
+            const bool terminal = state == rtc::PeerConnection::State::Closed ||
+                                  state == rtc::PeerConnection::State::Failed;
+            if (m_verbose || terminal) {
+                std::fprintf(stdout, "[rtc %s] PeerConnection state=%s\n", m_clientId.c_str(),
+                             stateName(state));
+                std::fflush(stdout);
+            }
             if (m_closing.load()) return;
-            if (state == rtc::PeerConnection::State::Closed ||
-                state == rtc::PeerConnection::State::Failed) {
+            if (terminal) {
                 m_videoOpen.store(false);
                 m_controlOpen.store(false);
                 const bool wasClosed = m_closed.exchange(true);
                 if (!wasClosed && m_callbacks.onClosed) {
                     m_callbacks.onClosed();
                 }
+            }
+        });
+
+        pc->onGatheringStateChange([this](rtc::PeerConnection::GatheringState state) {
+            if (m_verbose) {
+                std::fprintf(stdout, "[rtc %s] GatheringState=%s\n", m_clientId.c_str(),
+                             gatheringStateName(state));
+                std::fflush(stdout);
+            }
+        });
+
+        pc->onIceStateChange([this](rtc::PeerConnection::IceState state) {
+            if (m_verbose || state == rtc::PeerConnection::IceState::Failed) {
+                std::fprintf(stdout, "[rtc %s] IceState=%s\n", m_clientId.c_str(),
+                             iceStateName(state));
+                std::fflush(stdout);
             }
         });
 

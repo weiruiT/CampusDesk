@@ -37,7 +37,8 @@ set(MBEDTLS_USER_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbedtls_user_con
 
 FetchContent_Declare(mbedtls
     GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
-    GIT_TAG v3.6.2
+    # 3.6.5+ reassembles fragmented DTLS 1.2 ClientHello (Chrome/Edge PQC).
+    GIT_TAG v3.6.8
     GIT_SHALLOW TRUE
     GIT_SUBMODULES_RECURSE TRUE
     GIT_PROGRESS TRUE
@@ -107,6 +108,9 @@ FetchContent_Declare(libdatachannel
     GIT_PROGRESS TRUE
 )
 FetchContent_MakeAvailable(libdatachannel)
+
+set(LDC_SOURCE_DIR "${libdatachannel_SOURCE_DIR}")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_libdatachannel.cmake")
 
 # ---------------------------------------------------------------------------
 # CampusDesk Host executable

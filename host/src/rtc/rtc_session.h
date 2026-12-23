@@ -44,7 +44,8 @@ public:
         std::function<void(int monitorId)> onSwitchMonitor;
     };
 
-    RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks);
+    RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks,
+               bool verbose = false);
     ~RtcSession();
     RtcSession(const RtcSession&) = delete;
     RtcSession& operator=(const RtcSession&) = delete;
@@ -77,6 +78,7 @@ private:
     std::string m_clientId;
     std::vector<std::string> m_iceServers;
     Callbacks m_callbacks;
+    bool m_verbose = false;
 
     mutable std::mutex m_channelMutex;
     std::shared_ptr<rtc::PeerConnection> m_pc;
