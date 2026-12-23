@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -86,6 +87,8 @@ private:
     std::shared_ptr<rtc::DataChannel> m_mouseChannel;
     std::shared_ptr<rtc::DataChannel> m_controlChannel;
     std::shared_ptr<rtc::RtpPacketizationConfig> m_rtpConfig;
+    std::shared_ptr<rtc::RtcpSrReporter> m_srReporter;
+    std::chrono::steady_clock::time_point m_lastSrTime{};
 
     std::mutex m_metaMutex;
     int m_metaW = 0;

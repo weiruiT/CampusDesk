@@ -113,6 +113,12 @@ const state = {
   codecName: '',
   pairInfo: null,
   statsPrev: null,
+  stallTicks: 0,
+  lastKfRequestAt: 0,
+  packetsLost: 0,
+  packetsReceived: 0,
+  framesDecoded: 0,
+  framesDropped: 0,
   lastClip: '',
 
   pingTimer: null,
@@ -450,6 +456,12 @@ function connectToHost(host) {
   state.codecName = '';
   state.pairInfo = null;
   state.statsPrev = null;
+  state.stallTicks = 0;
+  state.lastKfRequestAt = 0;
+  state.packetsLost = 0;
+  state.packetsReceived = 0;
+  state.framesDecoded = 0;
+  state.framesDropped = 0;
   state.pendingCandidates = [];
 
   els.overlay.classList.add('hidden');
@@ -548,6 +560,12 @@ function endSession(reason, notifyServer = true) {
   state.codecName = '';
   state.pairInfo = null;
   state.statsPrev = null;
+  state.stallTicks = 0;
+  state.lastKfRequestAt = 0;
+  state.packetsLost = 0;
+  state.packetsReceived = 0;
+  state.framesDecoded = 0;
+  state.framesDropped = 0;
   state.monitor = null;
   state.monitors = [];
 
@@ -996,10 +1014,23 @@ function updateHud() {
   els.hudIce.textContent = classifyRoute();
   els.hudRtt.textContent =
     state.rtt == null ? '—' : `${Math.round(state.rtt)} ms`;
-  const fps = state.fps || state.statFps;
-  els.hudFps.textContent = fps ? `${Math.round(fps)} fps` : '—';
+  if (state.statsPrev) {
+    const decFps = Math.max(0, Math.round(state.statFps || 0));
+    els.hudFps.textContent = state.fps
+      ? `${decFps} / ${Math.round(state.fps)} fps`
+      : `${decFps} fps`;
+  } else {
+    const fps = state.fps || state.statFps;
+    els.hudFps.textContent = fps ? `${Math.round(fps)} fps` : '—';
+  }
   const kbps = state.kbps || state.statKbps;
-  els.hudKbps.textContent = kbps ? `${Math.round(kbps)} kbps` : '—';
+  let rateText = kbps ? `${Math.round(kbps)} kbps` : '';
+  if (state.packetsLost > 0) {
+    rateText = rateText
+      ? `${rateText} · loss ${state.packetsLost}`
+      : `loss ${state.packetsLost}`;
+  }
+  els.hudKbps.textContent = rateText || '—';
   const enc = state.encoder || state.codecName;
   els.hudEncoder.textContent = enc || '—';
   const modeLabel = state.touchMode === 'trackpad' ? 'Trackpad' : 'Direct';
@@ -1009,6 +1040,9 @@ function updateHud() {
 }
 
 async function collectStats() {
+  if (state.inSession && els.remoteVideo.srcObject && els.remoteVideo.paused) {
+    els.remoteVideo.play().catch(() => {});
+  }
   const pc = state.pc;
   if (!pc) return;
   let report;
@@ -1040,30 +1074,87 @@ async function collectStats() {
     }
 
     const now = performance.now();
-    if (typeof inbound.bytesReceived === 'number') {
-      if (state.statsPrev && state.statsPrev.bytes != null) {
-        const dt = (now - state.statsPrev.time) / 1000;
-        if (dt > 0.2) {
-          const dBytes = inbound.bytesReceived - state.statsPrev.bytes;
+    const prev = state.statsPrev;
+    if (typeof inbound.framesDecoded === 'number') {
+      state.framesDecoded = inbound.framesDecoded;
+    }
+    if (typeof inbound.packetsLost === 'number') {
+      state.packetsLost = Math.max(0, Math.round(inbound.packetsLost));
+    }
+    if (typeof inbound.packetsReceived === 'number') {
+      state.packetsReceived = inbound.packetsReceived;
+    }
+    if (typeof inbound.framesDropped === 'number') {
+      state.framesDropped = inbound.framesDropped;
+    }
+
+    let dFramesDecoded = 0;
+    let dPackets = 0;
+    let haveFrameDelta = false;
+    if (prev && prev.time != null) {
+      const dt = (now - prev.time) / 1000;
+      if (dt > 0.2) {
+        if (typeof inbound.bytesReceived === 'number' && prev.bytes != null) {
+          const dBytes = inbound.bytesReceived - prev.bytes;
           state.statKbps = Math.max(0, Math.round((dBytes * 8) / dt / 1000));
-          if (
-            typeof inbound.framesPerSecond !== 'number' &&
-            typeof inbound.framesDecoded === 'number' &&
-            state.statsPrev.frames != null
-          ) {
-            const dFrames = inbound.framesDecoded - state.statsPrev.frames;
-            state.statFps = Math.max(0, Math.round(dFrames / dt));
-          }
+        }
+        if (
+          typeof inbound.framesDecoded === 'number' &&
+          prev.frames != null
+        ) {
+          dFramesDecoded = Math.max(
+            0,
+            inbound.framesDecoded - prev.frames
+          );
+          haveFrameDelta = true;
+          state.statFps = Math.max(0, Math.round(dFramesDecoded / dt));
+        }
+        if (
+          typeof inbound.packetsReceived === 'number' &&
+          prev.packetsReceived != null
+        ) {
+          dPackets = Math.max(
+            0,
+            inbound.packetsReceived - prev.packetsReceived
+          );
         }
       }
-      state.statsPrev = {
-        time: now,
-        bytes: inbound.bytesReceived,
-        frames: inbound.framesDecoded,
-      };
     }
-    if (typeof inbound.framesPerSecond === 'number') {
-      state.statFps = Math.round(inbound.framesPerSecond);
+    if (!haveFrameDelta && typeof inbound.framesPerSecond === 'number') {
+      state.statFps = Math.max(0, Math.round(inbound.framesPerSecond));
+    }
+
+    state.statsPrev = {
+      time: now,
+      bytes: inbound.bytesReceived,
+      frames: inbound.framesDecoded,
+      packetsReceived: inbound.packetsReceived,
+    };
+
+    if (
+      state.inSession &&
+      state.ctrlDC &&
+      state.ctrlDC.readyState === 'open'
+    ) {
+      if (dFramesDecoded > 0) {
+        state.stallTicks = 0;
+      } else if (
+        (dPackets > 0 || els.remoteVideo.videoWidth === 0) &&
+        dFramesDecoded === 0
+      ) {
+        state.stallTicks += 1;
+      }
+      if (state.stallTicks >= 2) {
+        const nowMs = Date.now();
+        if (
+          !state.lastKfRequestAt ||
+          nowMs - state.lastKfRequestAt >= 2000
+        ) {
+          state.lastKfRequestAt = nowMs;
+          state.stallTicks = 0;
+          sendControl({ t: 'kf' });
+        }
+      }
     }
   }
 
@@ -1188,6 +1279,9 @@ function onWheel(e) {
 
 function onPointerDown(e) {
   if (!state.inSession) return;
+  if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
+    els.remoteVideo.play().catch(() => {});
+  }
   els.inputLayer.focus({ preventScroll: true });
 
   if (e.pointerType === 'touch') {
@@ -1319,6 +1413,9 @@ function isEditableTarget(target) {
 
 function onKeyDown(e) {
   if (!state.inSession) return;
+  if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
+    els.remoteVideo.play().catch(() => {});
+  }
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
   if (e.isComposing || e.keyCode === 229) return;

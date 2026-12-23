@@ -38,7 +38,7 @@ struct Options {
     std::string hostId;
     std::string hostName;
     int fps = 60;
-    int bitrate = 10000;
+    int bitrate = 6000;
     int monitor = 0;
     std::vector<std::string> stun;
     bool selfTest = false;
@@ -156,7 +156,7 @@ void printUsage(const char* exe) {
         "  --host-id <id>     Host ID (default sanitized computer name)\n"
         "  --name <name>      Display name (default computer name)\n"
         "  --fps <n>          Target frame rate (default 60)\n"
-        "  --bitrate <kbps>   Target bitrate in kbps (default 10000)\n"
+        "  --bitrate <kbps>   Target bitrate in kbps (default 6000)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
@@ -455,8 +455,33 @@ int runSelfTest(const Options& opt) {
     uint64_t totalBytes = 0;
     bool annexBValid = true;
     bool allKeyframesValid = true;
+    bool allNonKeyframesValid = true;
+    bool nalsFiltered = true;
     bool firstKeyframeValid = false;
+    bool firstKeyframeSeen = false;
+    std::vector<int> firstKeyframeTypes;
     std::string firstKeyframeInfo;
+    auto formatNalTypes = [](const std::vector<int>& types) {
+        std::string s = "[";
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (i) s += ",";
+            s += std::to_string(types[i]);
+        }
+        s += "]";
+        return s;
+    };
+    auto keyframeLayoutOk = [](const std::vector<int>& types) {
+        if (types.size() < 3 || types[0] != 7 || types[1] != 8) return false;
+        bool hasIdr = false;
+        for (size_t i = 2; i < types.size(); ++i) {
+            if (types[i] == 5) {
+                hasIdr = true;
+            } else if (types[i] != 1) {
+                return false;
+            }
+        }
+        return hasIdr;
+    };
     bool forcedKeyframeTested = false;
     bool forcedKeyframeValid = false;
     bool attemptForced = false;
@@ -588,6 +613,11 @@ int runSelfTest(const Options& opt) {
         const bool starts4Byte = out.data.size() >= 4 && out.data[0] == 0 && out.data[1] == 0 &&
                                  out.data[2] == 0 && out.data[3] == 1;
         if (!starts4Byte) annexBValid = false;
+        bool hasForbiddenNal = false;
+        for (int t : nalTypes) {
+            if (t == 9 || t == 6 || t == 12) hasForbiddenNal = true;
+        }
+        if (hasForbiddenNal) nalsFiltered = false;
 
         if (out.keyframe) {
             ++keyframeCount;
@@ -595,35 +625,41 @@ int runSelfTest(const Options& opt) {
                 const int idc = findSpsProfileIdc(out.data);
                 if (idc >= 0) spsProfileIdc = idc;
             }
-            const bool spsPpsFirst =
-                nalTypes.size() >= 3 && nalTypes[0] == 7 && nalTypes[1] == 8 && hasSps && hasPps &&
-                hasIdr;
-            if (!starts4Byte || !spsPpsFirst) {
+            const bool layoutOk = keyframeLayoutOk(nalTypes) && hasSps && hasPps && hasIdr &&
+                                  !hasForbiddenNal;
+            if (!starts4Byte || !layoutOk) {
                 allKeyframesValid = false;
                 std::printf(
-                    "[self-test] keyframe validation FAIL: bytes=%zu nals=%zu first=(%d,%d,%d) sps=%d pps=%d idr=%d\n",
-                    out.data.size(), nalTypes.size(),
-                    nalTypes.size() > 0 ? nalTypes[0] : -1,
-                    nalTypes.size() > 1 ? nalTypes[1] : -1,
-                    nalTypes.size() > 2 ? nalTypes[2] : -1, hasSps ? 1 : 0, hasPps ? 1 : 0,
-                    hasIdr ? 1 : 0);
+                    "[self-test] keyframe validation FAIL: bytes=%zu nals=%zu types=%s forbidden=%d sps=%d pps=%d idr=%d\n",
+                    out.data.size(), nalTypes.size(), formatNalTypes(nalTypes).c_str(),
+                    hasForbiddenNal ? 1 : 0, hasSps ? 1 : 0, hasPps ? 1 : 0, hasIdr ? 1 : 0);
             }
-            if (!firstKeyframeValid) {
-                firstKeyframeValid = starts4Byte && spsPpsFirst;
+            if (!firstKeyframeSeen) {
+                firstKeyframeSeen = true;
+                firstKeyframeValid = starts4Byte && layoutOk;
+                firstKeyframeTypes = nalTypes;
                 char info[256];
                 std::snprintf(info, sizeof(info),
-                              "bytes=%zu nals=%zu types=[%d,%d,%d,...] SPS=%d PPS=%d IDR=%d",
-                              out.data.size(), nalTypes.size(),
-                              nalTypes.size() > 0 ? nalTypes[0] : -1,
-                              nalTypes.size() > 1 ? nalTypes[1] : -1,
-                              nalTypes.size() > 2 ? nalTypes[2] : -1, hasSps ? 1 : 0,
-                              hasPps ? 1 : 0, hasIdr ? 1 : 0);
+                              "bytes=%zu nals=%zu types=%s SPS=%d PPS=%d IDR=%d",
+                              out.data.size(), nalTypes.size(), formatNalTypes(nalTypes).c_str(),
+                              hasSps ? 1 : 0, hasPps ? 1 : 0, hasIdr ? 1 : 0);
                 firstKeyframeInfo = info;
             }
             if (attemptForced) {
-                forcedKeyframeValid = starts4Byte && spsPpsFirst;
+                forcedKeyframeValid = starts4Byte && layoutOk;
                 attemptForced = false;
             }
+        } else {
+            bool ok = !nalTypes.empty() && starts4Byte;
+            for (int t : nalTypes) {
+                if (t != 1) ok = false;
+            }
+            if (!ok && allNonKeyframesValid) {
+                std::printf(
+                    "[self-test] non-keyframe validation FAIL: bytes=%zu nals=%zu types=%s\n",
+                    out.data.size(), nalTypes.size(), formatNalTypes(nalTypes).c_str());
+            }
+            if (!ok) allNonKeyframesValid = false;
         }
     }
 
@@ -644,6 +680,10 @@ int runSelfTest(const Options& opt) {
         static_cast<unsigned long long>(keyframeCount),
         static_cast<unsigned long long>(totalBytes), kbps, elapsedMs);
     std::printf("[self-test] Annex-B start codes: %s\n", annexBValid ? "OK" : "FAIL");
+    std::printf("[self-test] keyframe NAL types: %s\n",
+                firstKeyframeTypes.empty() ? "[]" : formatNalTypes(firstKeyframeTypes).c_str());
+    std::printf("[self-test] NAL filter (no AUD(9)/SEI(6)/Filler(12)): %s\n",
+                nalsFiltered && allKeyframesValid && allNonKeyframesValid ? "OK" : "FAIL");
     std::printf("[self-test] keyframe SPS/PPS/IDR: %s%s%s\n",
                 allKeyframesValid && firstKeyframeValid ? "OK" : "FAIL",
                 firstKeyframeInfo.empty() ? "" : " - ", firstKeyframeInfo.c_str());
@@ -673,7 +713,8 @@ int runSelfTest(const Options& opt) {
     const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
-                      firstKeyframeValid && keymapOk && profileValid && pixelsValid;
+                      allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
+                      profileValid && pixelsValid;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 

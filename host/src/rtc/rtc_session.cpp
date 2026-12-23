@@ -119,6 +119,8 @@ RtcSession::~RtcSession() {
         m_controlChannel.reset();
         m_videoTrack.reset();
         m_rtpConfig.reset();
+        m_srReporter.reset();
+        m_lastSrTime = {};
         m_pc.reset();
     }
     pc.reset();
@@ -215,15 +217,23 @@ bool RtcSession::start() {
             rtc::NalUnit::Separator::StartSequence, rtpConfig);
         auto srReporter = std::make_shared<rtc::RtcpSrReporter>(rtpConfig);
         packetizer->addToChain(srReporter);
-        auto nackResponder = std::make_shared<rtc::RtcpNackResponder>();
+        auto nackResponder = std::make_shared<rtc::RtcpNackResponder>(2048);
         packetizer->addToChain(nackResponder);
         auto pliHandler = std::make_shared<rtc::PliHandler>([this]() {
             if (m_closing.load()) return;
+            if (m_verbose) {
+                std::fprintf(stdout, "[rtc] client %s PLI keyframe requested\n",
+                             m_clientId.c_str());
+                std::fflush(stdout);
+            }
             if (m_callbacks.onKeyframeRequest) {
                 m_callbacks.onKeyframeRequest();
             }
         });
         packetizer->addToChain(pliHandler);
+        auto pacingHandler = std::make_shared<rtc::PacingHandler>(25'000'000.0,
+                                                                  std::chrono::milliseconds(2));
+        packetizer->addToChain(pacingHandler);
 
         videoTrack->setMediaHandler(packetizer);
         videoTrack->onOpen([this]() {
@@ -286,6 +296,8 @@ bool RtcSession::start() {
             m_mouseChannel = mouseChannel;
             m_controlChannel = controlChannel;
             m_rtpConfig = rtpConfig;
+            m_srReporter = srReporter;
+            m_lastSrTime = {};
         }
 
         pc->setLocalDescription(rtc::Description::Type::Offer);
@@ -335,15 +347,32 @@ bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k
 
     std::shared_ptr<rtc::Track> track;
     std::shared_ptr<rtc::RtpPacketizationConfig> rtpConfig;
+    std::shared_ptr<rtc::RtcpSrReporter> srReporter;
     {
         std::lock_guard<std::mutex> lk(m_channelMutex);
         track = m_videoTrack;
         rtpConfig = m_rtpConfig;
+        srReporter = m_srReporter;
     }
     if (!track || !rtpConfig || !track->isOpen()) return false;
 
     try {
         rtpConfig->timestamp = ts90k;
+        if (srReporter) {
+            const auto now = std::chrono::steady_clock::now();
+            bool needsSr = false;
+            {
+                std::lock_guard<std::mutex> lk(m_channelMutex);
+                if (m_lastSrTime == std::chrono::steady_clock::time_point{} ||
+                    now - m_lastSrTime >= std::chrono::seconds(1)) {
+                    m_lastSrTime = now;
+                    needsSr = true;
+                }
+            }
+            if (needsSr) {
+                srReporter->setNeedsToReport();
+            }
+        }
         return track->send(reinterpret_cast<const rtc::byte*>(data), size);
     } catch (const std::exception&) {
         return false;

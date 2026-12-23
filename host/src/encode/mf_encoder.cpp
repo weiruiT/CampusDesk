@@ -786,30 +786,35 @@ void MfEncoder::buildOutputFrame(const uint8_t* data, size_t size, bool syncPoin
              syncPointFlag ? 1 : 0, forceKeyframe ? 1 : 0, key ? 1 : 0);
 
     out.data.clear();
-    out.keyframe = key;
+    out.keyframe = false;
 
     if (key) {
-        // Guarantee every keyframe begins with SPS + PPS + IDR in Annex-B form.
+        // WebRTC expects a clean Annex-B access unit: SPS + PPS followed by
+        // VCL slices only. AUD/SEI/Filler NALs are stripped to avoid strict
+        // hardware decoder stalls and malformed access-unit boundaries.
         if (!m_sps.empty()) out.data.insert(out.data.end(), m_sps.begin(), m_sps.end());
         if (!m_pps.empty()) out.data.insert(out.data.end(), m_pps.begin(), m_pps.end());
         for (const auto& nal : nals) {
-            if (nal.type == 7 || nal.type == 8) continue; // already prepended
-            out.data.insert(out.data.end(), nal.bytes.begin(), nal.bytes.end());
+            if (nal.type == 5 || nal.type == 1) {
+                out.data.insert(out.data.end(), nal.bytes.begin(), nal.bytes.end());
+            }
         }
     } else {
         for (const auto& nal : nals) {
-            if (nal.type == 7 || nal.type == 8) continue; // params travel with keyframes
-            out.data.insert(out.data.end(), nal.bytes.begin(), nal.bytes.end());
+            if (nal.type == 1) {
+                out.data.insert(out.data.end(), nal.bytes.begin(), nal.bytes.end());
+            }
         }
-    }
-
-    if (out.data.empty()) {
-        // Should not happen, but never emit an empty non-empty flag.
-        out.data.insert(out.data.end(), data, data + size);
     }
 
     out.width = m_width;
     out.height = m_height;
+    if (out.data.empty()) {
+        MF_DEBUG("output frame#%llu dropped: no VCL NALs",
+                 static_cast<unsigned long long>(m_frameIndex));
+        return;
+    }
+    out.keyframe = key;
 }
 
 bool MfEncoder::encode(const uint8_t* bgra, int width, int height, int stride, bool forceKeyframe,

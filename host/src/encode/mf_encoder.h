@@ -28,7 +28,7 @@ public:
         int width = 1920;
         int height = 1080;
         int fps = 60;
-        int bitrateKbps = 10000;
+        int bitrateKbps = 6000;
     };
 
     MfEncoder();
@@ -102,7 +102,7 @@ private:
     int m_width = 0;
     int m_height = 0;
     int m_fps = 60;
-    int m_bitrateKbps = 10000;
+    int m_bitrateKbps = 6000;
 
     uint64_t m_frameIndex = 0;
     std::atomic<bool> m_keyframeRequested{false};

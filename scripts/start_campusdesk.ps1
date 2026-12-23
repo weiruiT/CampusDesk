@@ -23,7 +23,7 @@
     Host capture/encode target FPS (default: 60).
 
 .PARAMETER Bitrate
-    Host target bitrate in kbps (default: 10000).
+    Host target bitrate in kbps (default: 6000).
 
 .PARAMETER Monitor
     Host monitor index to capture (default: 0).
@@ -49,7 +49,7 @@ param(
     [int]$Port = 8080,
     [switch]$Https,
     [int]$Fps = 60,
-    [int]$Bitrate = 10000,
+    [int]$Bitrate = 6000,
     [int]$Monitor = 0,
     [string]$Stun = "",
     [switch]$ServerOnly
