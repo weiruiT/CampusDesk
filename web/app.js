@@ -129,6 +129,7 @@ const state = {
 
   pingTimer: null,
   statsTimer: null,
+  initialKfTimer: null,
 };
 
 /* =========================================================================
@@ -540,6 +541,10 @@ function closePeer() {
   wheelAccum.x = 0;
   wheelAccum.y = 0;
   cancelDirectTimer();
+  if (state.initialKfTimer) {
+    clearTimeout(state.initialKfTimer);
+    state.initialKfTimer = null;
+  }
   touch.pointers.clear();
   touch.mode = 'idle';
   touch.centroid = null;
@@ -618,17 +623,29 @@ function setupDataChannel(channel) {
     channel.onclose = () => {
       if (state.ctrlDC === channel) state.ctrlDC = null;
     };
+    let opened = false;
     const onOpen = () => {
-      if (state.ctrlDC !== channel) return;
-      sendControl({ t: 'kf' });
+      if (opened || state.ctrlDC !== channel) return;
+      opened = true;
       sendControl({ t: 'ping', ts: Date.now() });
       startTimers();
       setHudConn('connected');
       els.placeholder.classList.add('hidden');
+      if (state.pc) scheduleInitialKfRequest(state.pc);
     };
     channel.onopen = onOpen;
     if (channel.readyState === 'open') onOpen();
   }
+}
+
+function scheduleInitialKfRequest(pc) {
+  if (state.initialKfTimer) return;
+  state.initialKfTimer = setTimeout(() => {
+    state.initialKfTimer = null;
+    if (state.pc === pc && !els.remoteVideo.videoWidth) {
+      sendControl({ t: 'kf' });
+    }
+  }, 800);
 }
 
 async function handleOffer(msg) {
@@ -669,11 +686,7 @@ async function handleOffer(msg) {
     els.placeholder.classList.add('hidden');
     const p = els.remoteVideo.play();
     if (p && typeof p.catch === 'function') p.catch(() => {});
-    setTimeout(() => {
-      if (state.pc === pc && !els.remoteVideo.videoWidth) {
-        sendControl({ t: 'kf' });
-      }
-    }, 350);
+    scheduleInitialKfRequest(pc);
   };
 
   pc.ondatachannel = (ev) => {

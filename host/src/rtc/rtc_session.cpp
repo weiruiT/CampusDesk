@@ -271,11 +271,12 @@ bool RtcSession::start() {
             }
         });
         packetizer->addToChain(pliHandler);
-        // 80 Mbps, 5ms interval -> 50KB budget per tick. A 90KB keyframe spreads
-        // over ~2 ticks (~10ms) to avoid a UDP microburst, yet even a 15ms OS
-        // tick delay still allows ~26 Mbps, so the encoder is never starved.
-        auto pacingHandler = std::make_shared<rtc::PacingHandler>(80'000'000.0,
-                                                                  std::chrono::milliseconds(5));
+        // 24 Mbps with a 1ms tick: each tick releases at most 3KB (~2-3 UDP
+        // packets), so a 60KB keyframe spreads smoothly over ~20ms with no
+        // Wi-Fi microbursts, while the sustained ceiling is 6x the 4 Mbps video
+        // bitrate so the encoder is never starved.
+        auto pacingHandler = std::make_shared<rtc::PacingHandler>(24'000'000.0,
+                                                                  std::chrono::milliseconds(1));
         packetizer->addToChain(pacingHandler);
 
         videoTrack->setMediaHandler(packetizer);
@@ -443,7 +444,11 @@ bool RtcSession::sendVideoFrame(const uint8_t* data, size_t size, uint32_t ts90k
                 srReporter->setNeedsToReport();
             }
         }
-        return track->send(reinterpret_cast<const rtc::byte*>(data), size);
+        // Note: when PacingHandler is in the media chain, it buffers outgoing
+        // packets and clears the vector, causing Track::send() to return false
+        // even though the frame was accepted and scheduled for paced delivery.
+        track->send(reinterpret_cast<const rtc::byte*>(data), size);
+        return true;
     } catch (const std::exception&) {
         return false;
     } catch (...) {

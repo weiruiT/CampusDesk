@@ -601,8 +601,7 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
     }
 
     const ULONG bitrateBps = static_cast<ULONG>(cfg.bitrateKbps) * 1000u;
-    const ULONG maxBitrateBps =
-        static_cast<ULONG>((static_cast<unsigned long long>(bitrateBps) * 3ull) / 2ull);
+    const ULONG bufferSize = std::max<ULONG>(65536u, bitrateBps / 4u);
 
     // Low latency, no B-frames for screen sharing responsiveness.
     setCodecValue(api, CODECAPI_AVLowLatencyMode, makeVariantBool(TRUE));
@@ -610,29 +609,20 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
     // Constrained Baseline (profile-level-id=42e01f) disables CABAC.
     setCodecValue(api, CODECAPI_AVEncH264CABACEnable, makeVariantBool(FALSE));
 
-    // Prefer LowDelayVBR so static->motion transitions on screen content do
-    // not spike QP; fall back to strict CBR if the MFT rejects the mode.
-    VARIANT vMode = makeVariantUI4(eAVEncCommonRateControlMode_LowDelayVBR);
-    HRESULT hrMode = api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &vMode);
-    VariantClear(&vMode);
-    if (SUCCEEDED(hrMode)) {
-        setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
-        setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(maxBitrateBps));
-        MF_DEBUG("rate control: LowDelayVBR mean=%lu max=%lu", bitrateBps, maxBitrateBps);
-    } else {
-        MF_DEBUG("LowDelayVBR rejected hr=0x%08lX, falling back to CBR",
-                 static_cast<unsigned long>(hrMode));
-        setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
-                      makeVariantUI4(eAVEncCommonRateControlMode_CBR));
-        setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
-        setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
-        setCodecValue(api, CODECAPI_AVEncCommonBufferSize,
-                      makeVariantUI4(std::max<ULONG>(100000, bitrateBps / 2)));
-    }
-    // Keyframe every ~1 second at max FPS in addition to explicit PLI/kf
-    // requests, keeping recovery fast on mostly-static screens.
-    setCodecValue(api, CODECAPI_AVEncMPVGOPSize,
-                  makeVariantUI4(static_cast<ULONG>(std::max(30, m_fps))));
+    // Strict CBR with a tight quarter-second VBV buffer: LowDelayVBR let Intel
+    // QSV emit 100-223 KB IDR keyframes that triggered PLI storms on Wi-Fi.
+    setCodecValue(api, CODECAPI_AVEncCommonRateControlMode,
+                  makeVariantUI4(eAVEncCommonRateControlMode_CBR));
+    setCodecValue(api, CODECAPI_AVEncCommonMeanBitRate, makeVariantUI4(bitrateBps));
+    setCodecValue(api, CODECAPI_AVEncCommonMaxBitRate, makeVariantUI4(bitrateBps));
+    setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(bufferSize));
+    MF_DEBUG("rate control: CBR bitrate=%lu buffer=%lu", bitrateBps, bufferSize);
+
+    // Long GOP: periodic IDR bursts destabilize remote desktop sessions, so
+    // keyframes come from connect, monitor switch, and PLI/kf recovery instead.
+    const ULONG gopSize =
+        std::max<ULONG>(600u, static_cast<ULONG>(std::max(1, m_fps)) * 10u);
+    setCodecValue(api, CODECAPI_AVEncMPVGOPSize, makeVariantUI4(gopSize));
 }
 
 void MfEncoder::queryOutputInfo() {

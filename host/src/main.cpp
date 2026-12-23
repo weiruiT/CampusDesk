@@ -40,7 +40,7 @@ struct Options {
     std::string hostId;
     std::string hostName;
     int fps = 60;
-    int bitrate = 5000;
+    int bitrate = 4000;
     int monitor = 0;
     std::vector<std::string> stun;
     bool selfTest = false;
@@ -226,7 +226,7 @@ void printUsage(const char* exe) {
         "  --host-id <id>     Host ID (default sanitized computer name)\n"
         "  --name <name>      Display name (default computer name)\n"
         "  --fps <n>          Target frame rate (default 60)\n"
-        "  --bitrate <kbps>   Target bitrate in kbps (default 5000)\n"
+        "  --bitrate <kbps>   Target bitrate in kbps (default 4000)\n"
         "  --monitor <index>  Monitor index to capture (default 0)\n"
         "  --stun <url[,url]> STUN server(s), repeatable (default none)\n"
         "  --insecure-tls     Skip TLS certificate verification for wss:// (default false)\n"
@@ -885,6 +885,9 @@ int main(int argc, char** argv) {
     std::mutex signalMutex;
     std::deque<std::string> signalQueue;
     std::atomic<bool> keyframeNeeded{false};
+    // Main-thread owned: last keyframe emission time, gating forced keyframes
+    // (PLI/kf) to at most one per 500ms.
+    Clock::time_point lastKeyframeSentAt{};
     std::mutex resyncMutex;
     bool resyncPending = false;
     Clock::time_point resyncAt{};
@@ -975,13 +978,8 @@ int main(int argc, char** argv) {
             j["mid"] = mid;
             queueSignal(j);
         };
-        cb.onVideoOpen = [clientId, &keyframeNeeded, &resyncMutex, &resyncPending, &resyncAt]() {
+        cb.onVideoOpen = [clientId, &keyframeNeeded]() {
             keyframeNeeded.store(true);
-            {
-                std::lock_guard<std::mutex> lk(resyncMutex);
-                resyncPending = true;
-                resyncAt = Clock::now() + std::chrono::milliseconds(300);
-            }
             logLine("client %s video track open", clientId.c_str());
         };
         cb.onVideoClosed = [clientId]() {
@@ -1100,6 +1098,7 @@ int main(int argc, char** argv) {
                 logLine("signaling: client_connect without clientId");
                 return;
             }
+            const bool hadNoSessions = sessions.empty();
             auto existing = sessions.find(clientId);
             if (existing != sessions.end()) {
                 existing->second->close();
@@ -1111,6 +1110,9 @@ int main(int argc, char** argv) {
             session->setMeta(capture.width(), capture.height(), activeMonitor,
                              buildMonitorMetas());
             sessions[clientId] = session;
+            if (hadNoSessions) {
+                lastKeyframeSentAt = Clock::time_point{};
+            }
             logLine("signaling: client %s connecting, creating offer", clientId.c_str());
             if (!session->start()) {
                 logLine("failed to start WebRTC session for %s", clientId.c_str());
@@ -1271,7 +1273,15 @@ int main(int argc, char** argv) {
 
     auto consumeKeyframe = [&]() -> bool {
         checkResync();
-        return keyframeNeeded.exchange(false);
+        if (!keyframeNeeded.load()) return false;
+        const auto now = Clock::now();
+        if (lastKeyframeSentAt != Clock::time_point{} &&
+            now - lastKeyframeSentAt < std::chrono::milliseconds(500)) {
+            return false;
+        }
+        if (!keyframeNeeded.exchange(false)) return false;
+        lastKeyframeSentAt = now;
+        return true;
     };
 
     // Encoded frame statistics (sliding 0.5s window).
@@ -1396,6 +1406,10 @@ int main(int argc, char** argv) {
             return false;
         }
         ++diagWin.encOk;
+        if (force) {
+            diagWriteLine("FORCE_RESULT force=1 actualKey=%d bytes=%zu encMs=%.2f",
+                          out.keyframe ? 1 : 0, out.data.size(), encoder.lastEncodeMs());
+        }
         if (out.data.size() > 120000) {
             diagWriteLine("frameBytes=%zu > 120000 keyframe=%d", out.data.size(),
                           out.keyframe ? 1 : 0);
@@ -1415,7 +1429,10 @@ int main(int argc, char** argv) {
         const auto sendEnd = Clock::now();
         if (sentTo > 0) {
             ++diagWin.sentFrames;
-            if (out.keyframe) ++diagWin.sentKf;
+            if (out.keyframe) {
+                ++diagWin.sentKf;
+                lastKeyframeSentAt = Clock::now();
+            }
             diagWin.sentBytes += out.data.size();
             if (out.data.size() > diagWin.maxFrameBytes) {
                 diagWin.maxFrameBytes = out.data.size();
@@ -1532,6 +1549,7 @@ int main(int argc, char** argv) {
                         haveCachedFrame = false;
                         haveDeadline = false;
                         keyframeNeeded.store(true);
+                        lastKeyframeSentAt = Clock::time_point{};
                         {
                             std::lock_guard<std::mutex> lk(resyncMutex);
                             resyncPending = true;
@@ -1636,15 +1654,17 @@ int main(int argc, char** argv) {
             // On an idle desktop, still emit requested keyframes from the cached frame.
             checkResync();
             if (keyframeNeeded.load() && haveCachedFrame && !cachedFrame.empty()) {
-                keyframeNeeded.store(false);
-                LARGE_INTEGER qpcNow{};
-                QueryPerformanceCounter(&qpcNow);
-                if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride,
-                                   qpcNow.QuadPart, true)) {
-                    keyframeNeeded.store(true);
-                } else {
-                    nextFrameDeadline = Clock::now() + frameInterval;
-                    haveDeadline = true;
+                if (consumeKeyframe()) {
+                    LARGE_INTEGER qpcNow{};
+                    QueryPerformanceCounter(&qpcNow);
+                    if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride,
+                                       qpcNow.QuadPart, true)) {
+                        keyframeNeeded.store(true);
+                        lastKeyframeSentAt = Clock::time_point{};
+                    } else {
+                        nextFrameDeadline = Clock::now() + frameInterval;
+                        haveDeadline = true;
+                    }
                 }
             } else if (keyframeNeeded.load()) {
                 const auto tNow = Clock::now();
@@ -1730,6 +1750,7 @@ int main(int argc, char** argv) {
         if (!encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride, view.qpc, force) &&
             force) {
             keyframeNeeded.store(true);
+            lastKeyframeSentAt = Clock::time_point{};
         }
 
         nextFrameDeadline = Clock::now() + frameInterval;
