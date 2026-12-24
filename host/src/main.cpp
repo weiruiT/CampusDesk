@@ -298,6 +298,30 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+std::vector<std::string> parseIceServersJson(const nlohmann::json& arr) {
+    std::vector<std::string> out;
+    if (!arr.is_array()) return out;
+    for (const auto& entry : arr) {
+        if (entry.is_string()) {
+            const std::string url = entry.get<std::string>();
+            if (!url.empty()) out.push_back(url);
+        } else if (entry.is_object() && entry.contains("urls")) {
+            const auto& urls = entry["urls"];
+            if (urls.is_string()) {
+                const std::string url = urls.get<std::string>();
+                if (!url.empty()) out.push_back(url);
+            } else if (urls.is_array()) {
+                for (const auto& u : urls) {
+                    if (!u.is_string()) continue;
+                    const std::string url = u.get<std::string>();
+                    if (!url.empty()) out.push_back(url);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 void printUsage(const char* exe) {
     std::printf(
         "Usage: %s [options]\n"
@@ -1399,6 +1423,20 @@ int main(int argc, char** argv) {
     bool wsConnecting = false;
     uint64_t wsGen = 0;
     Clock::time_point nextWsAttempt = Clock::now();
+    std::vector<std::string> serverStun;
+
+    auto effectiveStunServers = [&]() {
+        std::vector<std::string> merged;
+        merged.reserve(opt.stun.size() + serverStun.size());
+        auto addUnique = [&merged](const std::string& url) {
+            if (std::find(merged.begin(), merged.end(), url) == merged.end()) {
+                merged.push_back(url);
+            }
+        };
+        for (const auto& url : opt.stun) addUnique(url);
+        for (const auto& url : serverStun) addUnique(url);
+        return merged;
+    };
 
     auto closeAllSessions = [&]() {
         for (auto& kv : fileManagers) {
@@ -1499,8 +1537,12 @@ int main(int argc, char** argv) {
         }
         const std::string type = j.value("type", std::string());
         if (type == "registered") {
-            logLine("signaling: registered as host %s (%s)",
-                    j.value("hostId", opt.hostId).c_str(), opt.hostName.c_str());
+            serverStun.clear();
+            if (j.contains("iceServers")) {
+                serverStun = parseIceServersJson(j["iceServers"]);
+            }
+            logLine("signaling: registered as host %s (%s) serverStun=%zu", opt.hostId.c_str(),
+                    opt.hostName.c_str(), serverStun.size());
         } else if (type == "client_connect") {
             const std::string clientId = j.value("clientId", std::string());
             if (clientId.empty()) {
@@ -1541,7 +1583,7 @@ int main(int argc, char** argv) {
             }
             clientIps[clientId] = clientIp;
             auto ftSlot = std::make_shared<std::weak_ptr<FileTransferManager>>();
-            auto session = std::make_shared<RtcSession>(clientId, opt.stun,
+            auto session = std::make_shared<RtcSession>(clientId, effectiveStunServers(),
                                                         buildCallbacks(clientId, ftSlot),
                                                         opt.verbose);
             {
@@ -1719,6 +1761,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(signalMutex);
             signalQueue.clear();
         }
+        serverStun.clear();
         nextWsAttempt = Clock::now() + std::chrono::seconds(3);
     };
 

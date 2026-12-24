@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import ipaddress
 import json
 import os
 import socket
+import struct
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +52,62 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
+
+
+STUN_MAGIC_COOKIE = 0x2112A442
+
+
+def build_stun_binding_response(request: bytes, addr: tuple) -> bytes | None:
+    """Build an RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS."""
+    if len(request) < 20:
+        return None
+    msg_type, _length, cookie = struct.unpack("!HHI", request[:8])
+    if msg_type != 0x0001 or cookie != STUN_MAGIC_COOKIE:
+        return None
+    tx_id = request[8:20]
+
+    try:
+        ip = ipaddress.ip_address(addr[0])
+        port = int(addr[1])
+    except (ValueError, IndexError, TypeError):
+        return None
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    xport = port ^ 0x2112
+    if ip.version == 4:
+        xip = int(ip) ^ STUN_MAGIC_COOKIE
+        value = struct.pack("!BBHI", 0, 0x01, xport, xip)
+    else:
+        mask = struct.pack("!I", STUN_MAGIC_COOKIE) + tx_id
+        xip_bytes = bytes(a ^ b for a, b in zip(ip.packed, mask))
+        value = struct.pack("!BBH", 0, 0x02, xport) + xip_bytes
+
+    return (
+        struct.pack("!HHI12s", 0x0101, 4 + len(value), STUN_MAGIC_COOKIE, tx_id)
+        + struct.pack("!HH", 0x0020, len(value))
+        + value
+    )
+
+
+class StunUdpProtocol(asyncio.DatagramProtocol):
+    transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        resp = build_stun_binding_response(data, addr)
+        if resp is None:
+            return
+        try:
+            if self.transport is not None:
+                self.transport.sendto(resp, addr)
+        except Exception:
+            pass
+
+    def error_received(self, exc: Exception) -> None:
+        pass
 
 
 class AuthRateLimiter:
@@ -236,7 +295,13 @@ class SignalingHub:
         self.host_clients.setdefault(host_id, set())
 
         await self.safe_send(
-            conn, {"type": "registered", "role": "host", "hostId": host_id}
+            conn,
+            {
+                "type": "registered",
+                "role": "host",
+                "hostId": host_id,
+                "iceServers": self.ice_servers,
+            },
         )
         await self.broadcast_host_list()
         return True
@@ -408,6 +473,8 @@ def create_app(
     telemetry_path: Path | str | None = None,
     max_auth_failures: int | None = None,
     lockout_seconds: int | None = None,
+    stun_port: int = 0,
+    stun_bind_host: str = "0.0.0.0",
 ) -> FastAPI:
     if max_auth_failures is None:
         max_auth_failures = _env_int("CAMPUSDESK_MAX_AUTH_FAILURES", 5)
@@ -422,7 +489,42 @@ def create_app(
         ),
     )
 
-    app = FastAPI(title="CampusDesk", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.stun_transport = None
+        app.state.stun_port_bound = None
+        if stun_port and stun_port > 0:
+            loop = asyncio.get_running_loop()
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    StunUdpProtocol, local_addr=(stun_bind_host, stun_port)
+                )
+                app.state.stun_transport = transport
+                app.state.stun_port_bound = transport.get_extra_info("sockname")[1]
+            except OSError as exc:
+                print(
+                    f"Warning: built-in STUN server could not bind "
+                    f"{stun_bind_host}:{stun_port}: {exc}",
+                    file=sys.stderr,
+                )
+        try:
+            yield
+        finally:
+            transport = getattr(app.state, "stun_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+                app.state.stun_transport = None
+
+    app = FastAPI(
+        title="CampusDesk",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
     app.state.hub = hub
 
     @app.middleware("http")
@@ -591,6 +693,28 @@ def detect_local_addresses() -> list[tuple[str, int]]:
     return [(ip, 4) for ip in v4] + [(ip, 6) for ip in v6]
 
 
+def pick_best_lan_ipv4() -> str | None:
+    """Pick the most suitable non-loopback IPv4 for advertising the built-in STUN server."""
+    avoided_prefixes = ("198.18.", "100.", "172.31.", "169.254.")
+    preferred_prefixes = ("114.214.", "210.45.", "192.168.", "10.")
+    candidates = [
+        ip
+        for ip, version in detect_local_addresses()
+        if version == 4 and not ip.startswith(avoided_prefixes)
+    ]
+    if not candidates:
+        return None
+
+    def rank(ip_str: str) -> tuple[int, tuple[int, ...]]:
+        octets = tuple(int(p) for p in ip_str.split("."))
+        for idx, prefix in enumerate(preferred_prefixes):
+            if ip_str.startswith(prefix):
+                return (idx, octets)
+        return (len(preferred_prefixes), octets)
+
+    return min(candidates, key=rank)
+
+
 def format_urls(host: str, port: int, use_ssl: bool) -> list[str]:
     scheme = "https" if use_ssl else "http"
     ws_scheme = "wss" if use_ssl else "ws"
@@ -604,7 +728,14 @@ def format_urls(host: str, port: int, use_ssl: bool) -> list[str]:
     return urls
 
 
-def print_banner(host: str, port: int, use_ssl: bool, hub: SignalingHub) -> None:
+def print_banner(
+    host: str,
+    port: int,
+    use_ssl: bool,
+    hub: SignalingHub,
+    stun_port: int = 0,
+    stun_advertised: str | None = None,
+) -> None:
     line = "=" * 62
     print(line)
     print(" CampusDesk Signaling & Web Server")
@@ -612,6 +743,13 @@ def print_banner(host: str, port: int, use_ssl: bool, hub: SignalingHub) -> None
     print(f" Bind address : {host}:{port}")
     print(f" Token        : {hub.token}")
     print(f" ICE servers  : {hub.ice_servers or 'none (direct LAN host candidates)'}")
+    if stun_port and stun_port > 0:
+        if stun_advertised:
+            print(f" Built-in STUN: udp://{stun_advertised}:{stun_port}")
+        else:
+            print(f" Built-in STUN: UDP port {stun_port} (no LAN IPv4 advertised)")
+    else:
+        print(" Built-in STUN: disabled")
     print("-" * 62)
     print(" Open on another Windows PC or iPad:")
     for ip, version in detect_local_addresses():
@@ -641,7 +779,46 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated STUN/TURN URLs (default env CAMPUSDESK_STUN)",
     )
+    parser.add_argument(
+        "--stun-port",
+        type=int,
+        default=3478,
+        help="Built-in RFC 5389 UDP STUN port; 0 to disable (default 3478)",
+    )
+    parser.add_argument(
+        "--stun-host",
+        default=None,
+        help="Advertised LAN IP for built-in STUN server (default: auto-detected LAN IPv4)",
+    )
     return parser
+
+
+def _normalize_ice_urls(urls: Any) -> tuple[str, ...]:
+    if isinstance(urls, str):
+        return (urls,)
+    if isinstance(urls, (list, tuple)):
+        return tuple(str(u) for u in urls)
+    return ()
+
+
+def build_ice_servers(stun_arg: str | None, stun_port: int, stun_host: str | None) -> list[dict[str, Any]]:
+    ice_servers: list[dict[str, Any]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def add(entry: dict[str, Any]) -> None:
+        key = _normalize_ice_urls(entry.get("urls"))
+        if not key or key in seen:
+            return
+        seen.add(key)
+        ice_servers.append(entry)
+
+    if stun_port and stun_port > 0:
+        adv_ip = stun_host or pick_best_lan_ipv4()
+        if adv_ip:
+            add({"urls": f"stun:{adv_ip}:{stun_port}"})
+    for entry in parse_ice_servers(stun_arg):
+        add(entry)
+    return ice_servers
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -650,11 +827,23 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --ssl-cert and --ssl-key must be provided together", file=sys.stderr)
         return 2
 
-    ice_servers = parse_ice_servers(args.stun)
-    app = create_app(token=args.token, ice_servers=ice_servers)
+    ice_servers = build_ice_servers(args.stun, args.stun_port, args.stun_host)
+    app = create_app(
+        token=args.token,
+        ice_servers=ice_servers,
+        stun_port=args.stun_port,
+    )
 
     use_ssl = bool(args.ssl_cert and args.ssl_key)
-    print_banner(args.host, args.port, use_ssl, app.state.hub)
+    stun_advertised = args.stun_host or pick_best_lan_ipv4() if args.stun_port > 0 else None
+    print_banner(
+        args.host,
+        args.port,
+        use_ssl,
+        app.state.hub,
+        stun_port=args.stun_port,
+        stun_advertised=stun_advertised,
+    )
 
     import uvicorn
 

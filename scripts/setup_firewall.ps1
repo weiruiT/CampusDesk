@@ -12,6 +12,9 @@
 .PARAMETER Port
     Inbound TCP port to scope (default: 8080).
 
+.PARAMETER StunPort
+    Inbound UDP port for the built-in STUN server (default: 3478; 0 to skip).
+
 .PARAMETER Remove
     Remove all CampusDesk-* firewall rules created by this script.
 
@@ -27,6 +30,7 @@
 [CmdletBinding()]
 param(
     [int]$Port = 8080,
+    [int]$StunPort = 3478,
     [switch]$Remove,
     [string[]]$AllowedSubnets = @(
         "127.0.0.1",
@@ -45,6 +49,10 @@ $ErrorActionPreference = "Stop"
 
 if ($Port -lt 1 -or $Port -gt 65535) {
     Write-Host ("[ERROR] Invalid -Port {0} (expected 1..65535)." -f $Port) -ForegroundColor Red
+    exit 1
+}
+if ($StunPort -lt 0 -or $StunPort -gt 65535) {
+    Write-Host ("[ERROR] Invalid -StunPort {0} (expected 0 to disable or 1..65535)." -f $StunPort) -ForegroundColor Red
     exit 1
 }
 
@@ -127,9 +135,52 @@ if ($effectiveSubnets.Count -ne $AllowedSubnets.Count) {
     Write-Host "            Loopback traffic is already handled locally and is not blocked by this rule." -ForegroundColor DarkYellow
 }
 
+# ---------------------------------------------------------------------------
+# Create scoped inbound UDP allow rule for built-in STUN
+# ---------------------------------------------------------------------------
+$stunRuleName = "CampusDesk-Stun-Allow-$StunPort"
+$stunRuleCreated = $false
+if ($StunPort -gt 0) {
+    $udpSubnets = @($effectiveSubnets)
+    $udpLastErr = $null
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            New-NetFirewallRule -DisplayName $stunRuleName `
+                -Description "CampusDesk: allow inbound UDP $StunPort (STUN) from campus LAN and Tailscale only" `
+                -Direction Inbound `
+                -Protocol UDP `
+                -LocalPort $StunPort `
+                -Action Allow `
+                -RemoteAddress $udpSubnets `
+                -Profile Any -ErrorAction Stop | Out-Null
+            $stunRuleCreated = $true
+            break
+        } catch {
+            $udpLastErr = $_
+            if ($attempt -eq 0) {
+                $udpSubnets = @($udpSubnets | Where-Object { $_ -ne "::1" })
+            } elseif ($attempt -eq 1) {
+                $udpSubnets = @($udpSubnets | Where-Object { $_ -ne "127.0.0.1" -and $_ -ne "::1" })
+            } else {
+                break
+            }
+        }
+    }
+    if (-not $stunRuleCreated) {
+        $msg = ""
+        if ($null -ne $udpLastErr) { $msg = $udpLastErr.Exception.Message }
+        Write-Host ("[ERROR] Failed to create firewall rule {0}: {1}" -f $stunRuleName, $msg) -ForegroundColor Red
+        exit 1
+    }
+}
+
 Write-Host ""
 Write-Host ("[CampusDesk] Created inbound ALLOW rule: {0}" -f $ruleName) -ForegroundColor Green
-Write-Host ("            Port    : TCP {0}" -f $Port)
+if ($stunRuleCreated) {
+    Write-Host ("[CampusDesk] Created inbound ALLOW rule: {0}" -f $stunRuleName) -ForegroundColor Green
+}
+$udpPortText = if ($StunPort -gt 0) { [string]$StunPort } else { "disabled" }
+Write-Host ("            Ports   : TCP {0}, UDP {1}" -f $Port, $udpPortText)
 Write-Host ("            Profile : Any")
 Write-Host "            Allowed remote addresses:"
 foreach ($subnet in $effectiveSubnets) {

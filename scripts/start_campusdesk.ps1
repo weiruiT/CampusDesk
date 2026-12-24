@@ -43,6 +43,13 @@
 
 .PARAMETER Stun
     Optional comma-separated STUN/TURN URLs passed to server and host.
+    When omitted, a reliable public fallback is added unless -NoPublicStun is given.
+
+.PARAMETER StunPort
+    Built-in RFC 5389 UDP STUN server port (default: 3478; 0 to disable).
+
+.PARAMETER NoPublicStun
+    Do not add the default fallback public STUN server.
 
 .PARAMETER ServerOnly
     Only start the Python signaling/web server (no C++ host).
@@ -68,6 +75,8 @@ param(
     [int]$Monitor = 0,
     [int]$MaxClients = 2,
     [string]$Stun = "",
+    [int]$StunPort = 3478,
+    [switch]$NoPublicStun,
     [switch]$ResetToken,
     [switch]$NoQr,
     [switch]$ServerOnly
@@ -97,6 +106,7 @@ function ConvertTo-ArgString {
 function Get-ExitCodeText {
     param($Process)
     try {
+        if ($Process.HasExited) { $Process.WaitForExit() }
         $Process.Refresh()
         $code = $Process.ExitCode
         if ($null -eq $code) { return "unknown" }
@@ -197,6 +207,10 @@ if ($Fps -lt 1 -or $Fps -gt 240) {
 }
 if ($Bitrate -ne 0 -and $Bitrate -lt 100) {
     Write-Host ("[ERROR] Invalid -Bitrate {0} (expected 0 for auto or >= 100 kbps)." -f $Bitrate) -ForegroundColor Red
+    exit 1
+}
+if ($StunPort -lt 0 -or $StunPort -gt 65535) {
+    Write-Host ("[ERROR] Invalid -StunPort {0} (expected 0 to disable or 1..65535)." -f $StunPort) -ForegroundColor Red
     exit 1
 }
 $EffectiveBitrate = if ($Bitrate -gt 0) {
@@ -324,16 +338,29 @@ if ($Https) {
 # ---------------------------------------------------------------------------
 # Build argument lists
 # ---------------------------------------------------------------------------
+$lanRecords = Get-LanAddressRecords
+$bestLanIp = Get-BestLanIPv4 -Records $lanRecords
+
 $hasStun = -not [string]::IsNullOrWhiteSpace($Stun)
+$publicStunFallback = "stun:stun.chat.bilibili.com:3478"
+$effectiveStun = $Stun
+if (-not $hasStun -and -not $NoPublicStun) {
+    $effectiveStun = $publicStunFallback
+}
+$builtInStunEnabled = ($StunPort -gt 0 -and -not [string]::IsNullOrWhiteSpace($bestLanIp) -and $bestLanIp -ne "localhost")
 
 $serverArgs = @(
     $ServerScript,
     "--host", "0.0.0.0",
     "--port", [string]$Port,
-    "--token", $Token
+    "--token", $Token,
+    "--stun-port", [string]$StunPort
 )
-if ($hasStun) {
-    $serverArgs += @("--stun", $Stun)
+if ($builtInStunEnabled) {
+    $serverArgs += @("--stun-host", $bestLanIp)
+}
+if (-not [string]::IsNullOrWhiteSpace($effectiveStun)) {
+    $serverArgs += @("--stun", $effectiveStun)
 }
 if ($Https) {
     $serverArgs += @("--ssl-cert", $CertPath, "--ssl-key", $KeyPath)
@@ -482,8 +509,17 @@ if (-not $ServerOnly) {
         Write-Host "               (use -Mode crisp for full 12000 kbps quality)" -ForegroundColor DarkGray
     }
 }
+if ($builtInStunEnabled) {
+    Write-Host (" Built-in STUN: udp/{0} (advertised host {1})" -f $StunPort, $bestLanIp)
+} elseif ($StunPort -gt 0) {
+    Write-Host (" Built-in STUN: udp/{0} (no LAN IPv4 detected; host auto)" -f $StunPort)
+} else {
+    Write-Host " Built-in STUN: disabled"
+}
 if ($hasStun) {
     Write-Host (" STUN/TURN   : {0}" -f $Stun)
+} elseif (-not $NoPublicStun) {
+    Write-Host (" STUN/TURN   : {0} (public fallback; -NoPublicStun to disable)" -f $publicStunFallback)
 } else {
     Write-Host " STUN/TURN   : none (direct LAN host candidates)"
 }
@@ -492,8 +528,6 @@ Write-Host (" Local URL   : {0}://127.0.0.1:{1}/" -f $webScheme, $Port)
 Write-Host (" Host WS     : {0}" -f $wsUrl)
 Write-Host ("-" * 64) -ForegroundColor DarkGray
 
-$lanRecords = Get-LanAddressRecords
-$bestLanIp = Get-BestLanIPv4 -Records $lanRecords
 $pairingUrl = "{0}://{1}:{2}/#token={3}" -f $webScheme, $bestLanIp, $Port, $Token
 Write-Host ""
 
@@ -580,7 +614,7 @@ try {
             if ($hostProc -and $hostProc.HasExited) {
                 $hostExitCode = $null
                 try {
-                    $hostProc.Refresh()
+                    $hostProc.WaitForExit()
                     $hostExitCode = $hostProc.ExitCode
                 } catch {
                     $hostExitCode = $null
@@ -593,8 +627,12 @@ try {
                     Write-Host "[CampusDesk] Another CampusDesk Host is already running (check the system tray icon, or run .\scripts\stop_campusdesk.ps1)." -ForegroundColor Yellow
                     $exitCode = 0
                     break
+                } elseif ($null -eq $hostExitCode) {
+                    Write-Host "[CampusDesk] Host exited with code unknown (could not read exit code)." -ForegroundColor Red
+                    $exitCode = 1
+                    break
                 } else {
-                    Write-Host ("[CampusDesk] Host exited with code {0}." -f (Get-ExitCodeText $hostProc)) -ForegroundColor Red
+                    Write-Host ("[CampusDesk] Host exited with code {0} (0x{1:X8})." -f $hostExitCode, $hostExitCode) -ForegroundColor Red
                     $exitCode = 1
                     break
                 }

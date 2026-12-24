@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -11,7 +14,13 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from main import DEFAULT_TOKEN, WEB_DIR, create_app  # noqa: E402
+from main import (  # noqa: E402
+    DEFAULT_TOKEN,
+    WEB_DIR,
+    StunUdpProtocol,
+    build_stun_binding_response,
+    create_app,
+)
 
 TOKEN = "test-secret-token"
 
@@ -50,7 +59,12 @@ def auth_msg(token: str = TOKEN) -> dict:
 def register_host(ws, host_id: str = "workstation-1") -> dict:
     ws.send_json(register_msg(host_id))
     msg = ws.receive_json()
-    assert msg == {"type": "registered", "role": "host", "hostId": host_id}
+    assert msg == {
+        "type": "registered",
+        "role": "host",
+        "hostId": host_id,
+        "iceServers": [],
+    }
     return msg
 
 
@@ -245,6 +259,7 @@ def test_stale_host_replaced_cleanly(client):
                     "type": "registered",
                     "role": "host",
                     "hostId": "dup-host",
+                    "iceServers": [],
                 }
                 msg = cws.receive_json()
                 assert msg["type"] == "host_list"
@@ -502,3 +517,148 @@ def test_connect_forwards_client_ip_and_host_disconnect_reason(client, app):
         hub = app.state.hub
         assert cid not in hub.host_clients.get("workstation-1", set())
         assert "workstation-1" not in hub.client_hosts.get(cid, set())
+
+
+# ---------------------------------------------------------------------------
+# ICE servers forwarded on register & built-in STUN
+# ---------------------------------------------------------------------------
+
+
+def test_host_register_includes_configured_ice_servers(tmp_path):
+    stun = [{"urls": ["stun:203.0.113.5:3478"]}]
+    app2 = create_app(
+        token=TOKEN,
+        web_dir=WEB_DIR,
+        ice_servers=stun,
+        telemetry_path=tmp_path / "client_telemetry.jsonl",
+    )
+    with TestClient(app2) as c:
+        with c.websocket_connect("/ws") as hws:
+            hws.send_json(register_msg("host-with-stun"))
+            msg = hws.receive_json()
+            assert msg == {
+                "type": "registered",
+                "role": "host",
+                "hostId": "host-with-stun",
+                "iceServers": stun,
+            }
+
+
+def test_stun_binding_response_ipv4():
+    tx_id = bytes(range(12))
+    request = struct.pack("!HHI12s", 0x0001, 0, 0x2112A442, tx_id)
+    resp = build_stun_binding_response(request, ("192.168.1.42", 54321))
+    assert resp is not None
+    msg_type, msg_len, cookie = struct.unpack("!HHI", resp[:8])
+    assert msg_type == 0x0101
+    assert cookie == 0x2112A442
+    assert resp[8:20] == tx_id
+    assert msg_len == len(resp) - 20
+
+    attr_type, attr_len = struct.unpack("!HH", resp[20:24])
+    assert attr_type == 0x0020
+    assert attr_len == 8
+    reserved, family, xport, xip = struct.unpack("!BBHI", resp[24:32])
+    assert reserved == 0
+    assert family == 0x01
+    assert xport ^ 0x2112 == 54321
+    assert xip ^ 0x2112A442 == int(ipaddress.IPv4Address("192.168.1.42"))
+
+
+def test_stun_binding_response_ipv6():
+    tx_id = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44\x55\x66\x77\x88"
+    request = struct.pack("!HHI12s", 0x0001, 0, 0x2112A442, tx_id)
+    resp = build_stun_binding_response(request, ("2001:db8::1", 40000))
+    assert resp is not None
+    msg_type, msg_len, cookie = struct.unpack("!HHI", resp[:8])
+    assert msg_type == 0x0101
+    assert cookie == 0x2112A442
+    assert resp[8:20] == tx_id
+    assert msg_len == len(resp) - 20
+
+    attr_type, attr_len = struct.unpack("!HH", resp[20:24])
+    assert attr_type == 0x0020
+    assert attr_len == 20
+    reserved, family, xport = struct.unpack("!BBH", resp[24:28])
+    assert reserved == 0
+    assert family == 0x02
+    assert xport ^ 0x2112 == 40000
+    mask = struct.pack("!I", 0x2112A442) + tx_id
+    decoded = bytes(a ^ b for a, b in zip(resp[28:44], mask))
+    assert decoded == ipaddress.IPv6Address("2001:db8::1").packed
+
+
+def test_stun_binding_response_ipv4_mapped_ipv6_unwraps():
+    tx_id = b"\x01" * 12
+    request = struct.pack("!HHI12s", 0x0001, 0, 0x2112A442, tx_id)
+    resp = build_stun_binding_response(request, ("::ffff:192.168.1.42", 54321))
+    assert resp is not None
+    _attr_type, attr_len = struct.unpack("!HH", resp[20:24])
+    assert attr_len == 8
+    _reserved, family, xport, xip = struct.unpack("!BBHI", resp[24:32])
+    assert family == 0x01
+    assert xport ^ 0x2112 == 54321
+    assert xip ^ 0x2112A442 == int(ipaddress.IPv4Address("192.168.1.42"))
+
+
+def test_stun_binding_response_rejects_invalid_packets():
+    assert build_stun_binding_response(b"", ("127.0.0.1", 1234)) is None
+    assert build_stun_binding_response(b"\x00" * 19, ("127.0.0.1", 1234)) is None
+    tx_id = b"\x00" * 12
+    # Wrong message type (not Binding Request)
+    wrong_type = struct.pack("!HHI12s", 0x0002, 0, 0x2112A442, tx_id)
+    assert build_stun_binding_response(wrong_type, ("127.0.0.1", 1234)) is None
+    # Wrong magic cookie
+    wrong_cookie = struct.pack("!HHI12s", 0x0001, 0, 0xDEADBEEF, tx_id)
+    assert build_stun_binding_response(wrong_cookie, ("127.0.0.1", 1234)) is None
+
+
+class _StunClientProtocol(asyncio.DatagramProtocol):
+    def __init__(self, fut: asyncio.Future[bytes]):
+        self.fut = fut
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        if not self.fut.done():
+            self.fut.set_result(data)
+
+
+def test_stun_udp_protocol_loopback():
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        server_transport, _ = await loop.create_datagram_endpoint(
+            StunUdpProtocol, local_addr=("127.0.0.1", 0)
+        )
+        try:
+            stun_port = server_transport.get_extra_info("sockname")[1]
+            fut: asyncio.Future[bytes] = loop.create_future()
+            client_transport, _ = await loop.create_datagram_endpoint(
+                lambda: _StunClientProtocol(fut), local_addr=("127.0.0.1", 0)
+            )
+            try:
+                client_port = client_transport.get_extra_info("sockname")[1]
+                tx_id = b"\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0"
+                request = struct.pack("!HHI12s", 0x0001, 0, 0x2112A442, tx_id)
+                client_transport.sendto(request, ("127.0.0.1", stun_port))
+                resp = await asyncio.wait_for(fut, timeout=5)
+            finally:
+                client_transport.close()
+        finally:
+            server_transport.close()
+        return resp, tx_id, client_port
+
+    resp, tx_id, client_port = asyncio.run(scenario())
+    assert len(resp) >= 32
+    msg_type, _msg_len, cookie = struct.unpack("!HHI", resp[:8])
+    assert msg_type == 0x0101
+    assert cookie == 0x2112A442
+    assert resp[8:20] == tx_id
+
+    attr_type, attr_len = struct.unpack("!HH", resp[20:24])
+    assert attr_type == 0x0020
+    assert attr_len == 8
+    _reserved, family, xport, xip = struct.unpack("!BBHI", resp[24:32])
+    assert family == 0x01
+    mapped_port = xport ^ 0x2112
+    mapped_ip = str(ipaddress.IPv4Address(xip ^ 0x2112A442))
+    assert mapped_ip == "127.0.0.1"
+    assert mapped_port == client_port
