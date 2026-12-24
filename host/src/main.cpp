@@ -527,6 +527,44 @@ static void normalizeCursorToRect(POINT pt, const RECT& rect, double& outX, doub
     outY = std::clamp(static_cast<double>(pt.y - rect.top) / static_cast<double>(h), 0.0, 1.0);
 }
 
+struct RtpTimestampClock {
+    int64_t freq = 10000000;
+    bool haveBase = false;
+    int64_t baseQpc = 0;
+    bool haveLast = false;
+    uint64_t lastTs64 = 0;
+
+    explicit RtpTimestampClock(int64_t qpcFrequency = 10000000)
+        : freq(qpcFrequency > 0 ? qpcFrequency : 10000000) {}
+
+    void reset() {
+        haveBase = false;
+        baseQpc = 0;
+        haveLast = false;
+        lastTs64 = 0;
+    }
+
+    uint32_t next(int64_t qpc) {
+        if (!haveBase) {
+            baseQpc = qpc;
+            haveBase = true;
+        }
+        const int64_t delta = qpc >= baseQpc ? (qpc - baseQpc) : 0;
+        const uint64_t uFreq = static_cast<uint64_t>(freq);
+        const uint64_t uDelta = static_cast<uint64_t>(delta);
+        // Split quotient/remainder so delta * 90000 never overflows uint64_t.
+        const uint64_t secs = uDelta / uFreq;
+        const uint64_t rem = uDelta % uFreq;
+        uint64_t ts64 = secs * 90000ull + (rem * 90000ull) / uFreq;
+        if (haveLast && ts64 <= lastTs64) {
+            ts64 = lastTs64 + 1ull;
+        }
+        lastTs64 = ts64;
+        haveLast = true;
+        return static_cast<uint32_t>(ts64);
+    }
+};
+
 int runSelfTest(const Options& opt) {
     std::printf("[self-test] CampusDesk host offline diagnostics (1.5s)\n");
     std::fflush(stdout);
@@ -964,6 +1002,38 @@ int runSelfTest(const Options& opt) {
     std::printf("[self-test] cursor telemetry normalize: %s\n",
                 cursorTelemetryOk ? "OK" : "FAIL");
 
+    bool rtpClockOk = true;
+    {
+        RtpTimestampClock clk(10000000);
+        const int64_t freq = 10000000;
+        const int64_t qpc0 = 1000000;
+        const uint32_t t0 = clk.next(qpc0);
+        if (t0 != 0) rtpClockOk = false;
+        const uint32_t t1 = clk.next(qpc0 + 166667);
+        const uint32_t dt1 = t1 - t0;
+        if (dt1 < 1490 || dt1 > 1510) rtpClockOk = false;
+        const int64_t sameQpc = qpc0 + 166667;
+        const uint32_t tSame = clk.next(sameQpc);
+        if (tSame != t1 + 1) rtpClockOk = false;
+
+        const int64_t qpc8h = sameQpc + 30600 * freq;
+        const uint32_t tAfter8h = clk.next(qpc8h);
+        const uint32_t tAfter8hNext = clk.next(qpc8h + 333333);
+        const uint32_t dt8h = tAfter8hNext - tAfter8h;
+        if (dt8h < 2990 || dt8h > 3010) rtpClockOk = false;
+
+        const int64_t qpc24h = qpc8h + 86400 * freq;
+        const uint32_t tAfter24h = clk.next(qpc24h);
+        const uint32_t tAfter24hNext = clk.next(qpc24h + 333333);
+        const uint32_t dt24h = tAfter24hNext - tAfter24h;
+        if (dt24h < 2990 || dt24h > 3010) rtpClockOk = false;
+
+        clk.reset();
+        if (clk.next(qpc24h + 500000) != 0) rtpClockOk = false;
+    }
+    std::printf("[self-test] RTP timestamp 64-bit clock (overnight wrap): %s\n",
+                rtpClockOk ? "OK" : "FAIL");
+
     std::string ftErr;
     const bool ftOk = FileTransferManager::runSelfTest(&ftErr);
     std::printf("[self-test] file transfer guard (sanitize/dedup): %s%s%s\n",
@@ -982,7 +1052,7 @@ int runSelfTest(const Options& opt) {
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
                       profileValid && pixelsValid && mtuOk && ftOk && clipImgOk &&
-                      cursorTelemetryOk;
+                      cursorTelemetryOk && rtpClockOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -1720,25 +1790,8 @@ int main(int argc, char** argv) {
     uint64_t statWindowBytes = 0;
 
     // Timestamp helper (90 kHz).
-    bool haveBaseQpc = false;
-    int64_t baseQpc = 0;
-    bool haveLastTs = false;
-    uint32_t lastTs = 0;
-    auto computeTs90k = [&](int64_t qpc) -> uint32_t {
-        if (!haveBaseQpc) {
-            baseQpc = qpc;
-            haveBaseQpc = true;
-        }
-        const int64_t delta = qpc >= baseQpc ? qpc - baseQpc : 0;
-        uint32_t ts = static_cast<uint32_t>(
-            static_cast<uint64_t>(delta) * 90000ull / static_cast<uint64_t>(qpcFreq.QuadPart));
-        if (haveLastTs && static_cast<int32_t>(ts - lastTs) <= 0) {
-            ts = lastTs + 1;
-        }
-        lastTs = ts;
-        haveLastTs = true;
-        return ts;
-    };
+    RtpTimestampClock rtpClock(qpcFreq.QuadPart);
+    auto computeTs90k = [&](int64_t qpc) -> uint32_t { return rtpClock.next(qpc); };
 
     // Cached last captured frame (BGRA, contiguous).
     std::vector<uint8_t> cachedFrame;
@@ -2107,6 +2160,7 @@ int main(int argc, char** argv) {
 
         if (!anyVideo) {
             haveDeadline = false;
+            rtpClock.reset();
             diagWindowActive = false;
             diagLastLoop = Clock::time_point{};
             diagWin = DiagWindow{};

@@ -642,7 +642,9 @@ void MfEncoder::configureCodecApi(const Config& cfg) {
         (void)setCodecValue(api, CODECAPI_AVEncCommonBufferSize, makeVariantUI4(bufferSize));
         (void)setCodecValue(api, CODECAPI_AVEncCommonQuality,
                             makeVariantUI4(static_cast<ULONG>(std::clamp(cfg.quality, 1, 100))));
-        (void)setCodecValue(api, CODECAPI_AVEncCommonQualityVsSpeed, makeVariantUI4(70u));
+        // 35u keeps maxQp crispness and 12 Mbps PeakConstrainedVBR while avoiding
+        // QSV's 22ms+ high-complexity TU preset, keeping encode ~10-15ms for 50-60 fps.
+        (void)setCodecValue(api, CODECAPI_AVEncCommonQualityVsSpeed, makeVariantUI4(35u));
         if (cfg.maxQp > 0) {
             (void)setCodecValue(api, CODECAPI_AVEncVideoMinQP, makeVariantUI4(12u));
             (void)setCodecValue(api, CODECAPI_AVEncVideoMaxQP,
