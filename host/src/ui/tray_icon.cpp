@@ -96,31 +96,78 @@ uint8_t toByte(double v) {
     return static_cast<uint8_t>(std::clamp(rounded, 0L, 255L));
 }
 
-// Renders a 32x32 alpha-blended monitor badge: warm-paper border, charcoal body,
-// and a blue (idle) or glowing terracotta (active) screen accent.
+// Renders a 32x32 alpha-blended Bourbaki v3 / Claude-style monitor badge:
+// - Idle:   Warm Paper tile (#FAF9F7), stone hairline border, Charcoal Ink
+//           geometric monitor frame, Clean Terracotta (#D97757) + Mineral Blue
+//           (#3B72A6) screen accents.
+// - Active: Clean Terracotta tile (#D97757), Warm Paper monitor outline, and a
+//           calm Sage Green (#2E7D5B) live-connection indicator dot.
 HICON createMonitorIcon(bool active) {
-    constexpr RoundRect kPaperBadge{1.0, 1.0, 31.0, 31.0, 7.0};
-    constexpr RoundRect kCharcoalBadge{3.0, 3.0, 29.0, 29.0, 5.0};
-    constexpr RoundRect kScreen{8.0, 7.0, 24.0, 17.5, 2.5};
-    constexpr RoundRect kScreenHighlight{11.0, 10.5, 21.0, 12.5, 1.0};
-    constexpr RoundRect kStand{14.0, 17.5, 18.0, 21.0, 0.8};
-    constexpr RoundRect kBase{10.0, 21.0, 22.0, 23.5, 1.2};
+    constexpr RoundRect kTileOuter{0.8, 0.8, 31.2, 31.2, 7.6};
+    constexpr RoundRect kTileInner{2.2, 2.2, 29.8, 29.8, 6.2};
+    constexpr RoundRect kMonitorOuter{6.2, 6.4, 25.8, 19.8, 2.8};
+    constexpr RoundRect kMonitorInner{8.5, 8.7, 23.5, 17.5, 1.1};
+    constexpr RoundRect kTopBar{10.2, 10.4, 21.8, 12.6, 0.8};
+    constexpr RoundRect kPromptBar{10.2, 14.3, 16.4, 15.9, 0.7};
+    constexpr RoundRect kStand{14.6, 19.6, 17.4, 23.4, 0.6};
+    constexpr RoundRect kBase{10.6, 23.0, 21.4, 25.4, 1.2};
 
+    // Bourbaki v3 Warm Paper / Clean Terracotta / Mineral Blue palette.
     const double paperR = 0xFA / 255.0;
     const double paperG = 0xF9 / 255.0;
     const double paperB = 0xF7 / 255.0;
 
-    const double charcoalR = 0x18 / 255.0;
-    const double charcoalG = 0x20 / 255.0;
-    const double charcoalB = 0x2A / 255.0;
+    const double stoneR = 0xD2 / 255.0;
+    const double stoneG = 0xC8 / 255.0;
+    const double stoneB = 0xBC / 255.0;
 
-    const double accentR = (active ? 0xD9 : 0x3B) / 255.0;
-    const double accentG = (active ? 0x77 : 0x72) / 255.0;
-    const double accentB = (active ? 0x57 : 0xA6) / 255.0;
+    const double inkR = 0x18 / 255.0;
+    const double inkG = 0x20 / 255.0;
+    const double inkB = 0x2A / 255.0;
 
-    const double brightR = (active ? 0xF2 : 0x6E) / 255.0;
-    const double brightG = (active ? 0x9E : 0xA0) / 255.0;
-    const double brightB = (active ? 0x80 : 0xCC) / 255.0;
+    const double terraR = 0xD9 / 255.0;
+    const double terraG = 0x77 / 255.0;
+    const double terraB = 0x57 / 255.0;
+
+    const double terraDeepR = 0xB8 / 255.0;
+    const double terraDeepG = 0x53 / 255.0;
+    const double terraDeepB = 0x32 / 255.0;
+
+    const double washR = 0xFD / 255.0;
+    const double washG = 0xF1 / 255.0;
+    const double washB = 0xEB / 255.0;
+
+    const double blueR = 0x3B / 255.0;
+    const double blueG = 0x72 / 255.0;
+    const double blueB = 0xA6 / 255.0;
+
+    const double sageR = 0x2E / 255.0;
+    const double sageG = 0x7D / 255.0;
+    const double sageB = 0x5B / 255.0;
+
+    const double tileBorderR = active ? terraDeepR : stoneR;
+    const double tileBorderG = active ? terraDeepG : stoneG;
+    const double tileBorderB = active ? terraDeepB : stoneB;
+
+    const double tileFillR = active ? terraR : paperR;
+    const double tileFillG = active ? terraG : paperG;
+    const double tileFillB = active ? terraB : paperB;
+
+    const double frameR = active ? paperR : inkR;
+    const double frameG = active ? paperG : inkG;
+    const double frameB = active ? paperB : inkB;
+
+    const double screenFillR = active ? terraDeepR : paperR;
+    const double screenFillG = active ? terraDeepG : paperG;
+    const double screenFillB = active ? terraDeepB : paperB;
+
+    const double topBarR = active ? washR : terraR;
+    const double topBarG = active ? washG : terraG;
+    const double topBarB = active ? washB : terraB;
+
+    const double promptR = active ? paperR : blueR;
+    const double promptG = active ? paperG : blueG;
+    const double promptB = active ? paperB : blueB;
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -153,30 +200,41 @@ HICON createMonitorIcon(bool active) {
                     const double y = py + (sy + 0.5) / kSubSamples;
 
                     Rgba sample{};
-                    if (roundRectDistance(x, y, kPaperBadge) <= 0.0) {
-                        blendOver(sample, paperR, paperG, paperB, 1.0);
+                    if (roundRectDistance(x, y, kTileOuter) <= 0.0) {
+                        blendOver(sample, tileBorderR, tileBorderG, tileBorderB, 1.0);
                     }
-                    if (roundRectDistance(x, y, kCharcoalBadge) <= 0.0) {
-                        blendOver(sample, charcoalR, charcoalG, charcoalB, 1.0);
+                    if (roundRectDistance(x, y, kTileInner) <= 0.0) {
+                        blendOver(sample, tileFillR, tileFillG, tileFillB, 1.0);
                     }
-                    if (active) {
-                        const double glowDist = roundRectDistance(x, y, kScreen);
-                        if (glowDist > 0.0 && glowDist < 2.4) {
-                            const double t = 1.0 - glowDist / 2.4;
-                            blendOver(sample, accentR, accentG, accentB, 0.42 * t * t);
-                        }
+                    if (roundRectDistance(x, y, kMonitorOuter) <= 0.0) {
+                        blendOver(sample, frameR, frameG, frameB, 1.0);
                     }
-                    if (roundRectDistance(x, y, kScreen) <= 0.0) {
-                        blendOver(sample, accentR, accentG, accentB, 1.0);
+                    if (roundRectDistance(x, y, kMonitorInner) <= 0.0) {
+                        blendOver(sample, screenFillR, screenFillG, screenFillB,
+                                  active ? 0.35 : 1.0);
                     }
-                    if (roundRectDistance(x, y, kScreenHighlight) <= 0.0) {
-                        blendOver(sample, brightR, brightG, brightB, 0.65);
+                    if (roundRectDistance(x, y, kTopBar) <= 0.0) {
+                        blendOver(sample, topBarR, topBarG, topBarB, active ? 0.92 : 1.0);
+                    }
+                    if (roundRectDistance(x, y, kPromptBar) <= 0.0) {
+                        blendOver(sample, promptR, promptG, promptB, active ? 0.65 : 0.90);
                     }
                     if (roundRectDistance(x, y, kStand) <= 0.0) {
-                        blendOver(sample, accentR, accentG, accentB, 1.0);
+                        blendOver(sample, frameR, frameG, frameB, 1.0);
                     }
                     if (roundRectDistance(x, y, kBase) <= 0.0) {
-                        blendOver(sample, accentR, accentG, accentB, 1.0);
+                        blendOver(sample, frameR, frameG, frameB, 1.0);
+                    }
+                    if (active) {
+                        const double dx = x - 25.0;
+                        const double dy = y - 25.0;
+                        const double dist = std::sqrt(dx * dx + dy * dy);
+                        if (dist <= 4.3) {
+                            blendOver(sample, paperR, paperG, paperB, 1.0);
+                        }
+                        if (dist <= 2.9) {
+                            blendOver(sample, sageR, sageG, sageB, 1.0);
+                        }
                     }
 
                     accum.r += sample.r;
