@@ -4183,6 +4183,56 @@ function resetClipboardSyncState() {
   focusClipSyncPending = false;
 }
 
+async function copyTextToLocalClipboard(text) {
+  if (typeof text !== 'string' || !text) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) {
+    /* Fall through to execCommand fallback (works on plain HTTP LAN origins). */
+  }
+
+  const prevActive = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText =
+    'position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    ok = document.execCommand('copy');
+  } catch (err) {
+    ok = false;
+  } finally {
+    ta.remove();
+    if (
+      prevActive &&
+      prevActive !== document.body &&
+      typeof prevActive.focus === 'function' &&
+      prevActive.isConnected
+    ) {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch (err) {
+        /* ignore */
+      }
+    } else if (state.inSession && els.inputLayer && !state.liveKeyboard) {
+      try {
+        els.inputLayer.focus({ preventScroll: true });
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+  return ok;
+}
+
 async function handleRemoteClip(text) {
   if (typeof text !== 'string' || !text) return;
   state.lastClip = text;
@@ -4195,15 +4245,10 @@ async function handleRemoteClip(text) {
     els.clipBanner.classList.add('hidden');
   }, 15000);
 
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      state.lastLocalClipSig = 't:' + text.length + ':' + fnv1a32(text);
-      showToast('Remote clipboard copied', 'ok');
-      return;
-    }
-  } catch (err) {
-    /* Safari requires a user gesture; fall back to the Copy banner button */
+  if (await copyTextToLocalClipboard(text)) {
+    state.lastLocalClipSig = 't:' + text.length + ':' + fnv1a32(text);
+    showToast('Remote clipboard copied', 'ok');
+    return;
   }
   showToast('Clipboard received — tap Copy to save', 'ok', 3500);
 }
@@ -5367,13 +5412,12 @@ function wireEvents() {
   /* Clipboard banner */
   els.btnClipCopy.addEventListener('click', async () => {
     const text = state.lastClip || els.clipBannerText.textContent || '';
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextToLocalClipboard(text)) {
       state.lastRemoteClipText = text;
       state.lastLocalClipSig = 't:' + text.length + ':' + fnv1a32(text);
       showToast('Copied to clipboard', 'ok');
       els.clipBanner.classList.add('hidden');
-    } catch (err) {
+    } else {
       showToast('Copy blocked — long-press the text to copy', 'error');
     }
   });
