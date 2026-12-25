@@ -577,7 +577,10 @@ bool RtcSession::sendControlJson(const std::string& payload) {
     }
     if (!control || !control->isOpen()) return false;
     try {
-        return control->send(payload);
+        // libdatachannel's DataChannel::send returns false when the message is
+        // queued in SctpTransport::mSendQueue (not an error); real errors throw.
+        (void)control->send(payload);
+        return true;
     } catch (const std::exception&) {
         return false;
     } catch (...) {
@@ -632,7 +635,10 @@ bool RtcSession::sendFileText(const std::string& payload) {
     }
     if (!file || !file->isOpen()) return false;
     try {
-        return file->send(payload);
+        // Return true even when libdatachannel queues the message into mSendQueue;
+        // FileTransferManager enforces backpressure via fileBufferedAmount().
+        (void)file->send(payload);
+        return true;
     } catch (const std::exception&) {
         return false;
     } catch (...) {
@@ -649,7 +655,10 @@ bool RtcSession::sendFileBinary(const uint8_t* data, size_t size) {
     }
     if (!file || !file->isOpen()) return false;
     try {
-        return file->send(reinterpret_cast<const rtc::byte*>(data), size);
+        // SctpTransport::send returns false when a chunk is queued into mSendQueue
+        // instead of sent synchronously; real failures throw std::exception.
+        (void)file->send(reinterpret_cast<const rtc::byte*>(data), size);
+        return true;
     } catch (const std::exception&) {
         return false;
     } catch (...) {

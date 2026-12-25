@@ -4771,6 +4771,20 @@ function startDownload(name) {
   }
 }
 
+function resetDownloadWatchdog(dl, ms = 30000) {
+  clearDownloadTimer(dl);
+  dl.timer = setTimeout(() => {
+    if (state.activeDownload !== dl || dl.cancelled) return;
+    dl.timer = null;
+    dl.cancelled = true;
+    state.activeDownload = null;
+    dl.chunks = [];
+    hideFileTransferBar();
+    showToast(`Download timed out: ${dl.name}`, 'error', 4200);
+    processUploadQueue();
+  }, ms);
+}
+
 function finishDownload(dl) {
   clearDownloadTimer(dl);
   const name = dl.name || 'download';
@@ -4788,13 +4802,14 @@ function finishDownload(dl) {
     document.body.appendChild(a);
     a.click();
     a.remove();
+    // Keep Blob URL alive long enough for Edge/Chrome HTTP download prompts ("Keep").
     setTimeout(() => {
       try {
         URL.revokeObjectURL(url);
       } catch (err) {
         /* ignore */
       }
-    }, 1500);
+    }, 60000);
   } catch (err) {
     showToast('Failed to save downloaded file', 'error', 3600);
     processUploadQueue();
@@ -4807,6 +4822,7 @@ function finishDownload(dl) {
 function handleFileBinaryChunk(data) {
   const dl = state.activeDownload;
   if (!dl || dl.cancelled) return;
+  resetDownloadWatchdog(dl, 30000);
   const view = new Uint8Array(data);
   dl.chunks.push(view);
   dl.received += view.byteLength;
@@ -4874,7 +4890,7 @@ function handleFileMessage(data) {
     case 'f_get_start': {
       const dl = state.activeDownload;
       if (!dl || msg.id !== dl.id) break;
-      clearDownloadTimer(dl);
+      resetDownloadWatchdog(dl, 30000);
       if (typeof msg.name === 'string' && msg.name) dl.name = msg.name;
       const size = Number(msg.size);
       dl.size = Number.isFinite(size) && size > 0 ? size : 0;

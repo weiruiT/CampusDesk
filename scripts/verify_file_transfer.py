@@ -5,8 +5,8 @@ Drives a real headless browser entirely through the Chrome DevTools Protocol
 signaling server and the real host binary, then exercises the live
 "file-transfer" WebRTC DataChannel end to end:
 
-  1. Upload   : 256 KiB deterministic payload in 16 KiB chunks -> SHA-256 match.
-  2. List     : f_list -> f_list_res contains test_payload.bin (262144 bytes).
+  1. Upload   : 2 MiB deterministic payload in 16 KiB chunks -> SHA-256 match.
+  2. List     : f_list -> f_list_res contains test_payload.bin (2097152 bytes).
   3. Download : f_get -> f_get_start + chunks + f_get_end -> SHA-256 match
                 computed in-browser with crypto.subtle.digest('SHA-256', ...).
   4. Security : path traversal f_get and f_put_start must be rejected or
@@ -45,9 +45,9 @@ HOST_ID = "verify-ft"
 HOST_NAME = "verify-ft"
 
 PAYLOAD_NAME = "test_payload.bin"
-PAYLOAD_SIZE = 256 * 1024  # 262144 bytes
+PAYLOAD_SIZE = 2 * 1024 * 1024  # 2097152 bytes (forces SCTP mSendQueue + backpressure)
 EXPECTED_CHUNK_SIZE = 16384
-EXPECTED_CHUNK_COUNT = PAYLOAD_SIZE // EXPECTED_CHUNK_SIZE  # 16
+EXPECTED_CHUNK_COUNT = PAYLOAD_SIZE // EXPECTED_CHUNK_SIZE  # 128
 
 TRAVERSAL_GET_NAME = "..\\..\\Windows\\win.ini"
 TRAVERSAL_PUT_NAME = "../../escape.txt"
@@ -144,7 +144,7 @@ UPLOAD_TEST_JS = r"""
   }
   const id = 'verify-up-1';
   const name = 'test_payload.bin';
-  const total = 262144;
+  const total = 2097152;
   const payload = new Uint8Array(total);
   for (let i = 0; i < total; i++) payload[i] = (i * 31 + 17) & 0xff;
   return await new Promise((resolve) => {
@@ -1009,14 +1009,14 @@ async def run_verification() -> int:
             raise
         await asyncio.sleep(0.3)
 
-        # ---- Test 1: Upload 256 KiB deterministic payload ----
+        # ---- Test 1: Upload 2 MiB deterministic payload ----
         print("[5/6] Running P2P transfer tests ...")
         upload_res = await cdp.evaluate(UPLOAD_TEST_JS, await_promise=True, timeout=60.0)
         target_path = tmp_transfer_dir / PAYLOAD_NAME
         if not isinstance(upload_res, dict) or not upload_res.get("ok"):
-            add_check(checks, "Upload: host accepted 256 KiB upload", False, repr(upload_res))
+            add_check(checks, "Upload: host accepted 2 MiB upload", False, repr(upload_res))
             add_check(checks, "Upload: f_put_ack chunkSize == 16384", False, "skipped")
-            add_check(checks, "Upload: sent 16 x 16 KiB chunks", False, "skipped")
+            add_check(checks, "Upload: sent 128 x 16 KiB chunks", False, "skipped")
             add_check(checks, "Upload: test_payload.bin exists on host disk", False, "skipped")
             add_check(checks, "Upload: SHA-256 matches byte-for-byte", False, "skipped")
         else:
@@ -1025,7 +1025,7 @@ async def run_verification() -> int:
             chunks_sent = int(upload_res.get("chunksSent") or 0)
             add_check(
                 checks,
-                "Upload: host accepted 256 KiB upload",
+                "Upload: host accepted 2 MiB upload",
                 True,
                 f"ack={json.dumps(ack)} chunksSent={chunks_sent} maxBuffered={upload_res.get('maxBuffered')}",
             )
@@ -1037,7 +1037,7 @@ async def run_verification() -> int:
             )
             add_check(
                 checks,
-                "Upload: sent 16 x 16 KiB chunks",
+                "Upload: sent 128 x 16 KiB chunks",
                 chunks_sent == EXPECTED_CHUNK_COUNT,
                 f"chunksSent={chunks_sent} expected={EXPECTED_CHUNK_COUNT}",
             )
@@ -1081,7 +1081,7 @@ async def run_verification() -> int:
             ok = bool(match) and match.get("size") == PAYLOAD_SIZE
             add_check(
                 checks,
-                "List: f_list_res includes test_payload.bin (262144 bytes)",
+                f"List: f_list_res includes test_payload.bin ({PAYLOAD_SIZE} bytes)",
                 ok,
                 f"dir={res_obj.get('dir')!r} maxBytes={res_obj.get('maxBytes')!r} "
                 f"count={len(files)} match={match!r}",
@@ -1089,7 +1089,7 @@ async def run_verification() -> int:
         else:
             add_check(
                 checks,
-                "List: f_list_res includes test_payload.bin (262144 bytes)",
+                f"List: f_list_res includes test_payload.bin ({PAYLOAD_SIZE} bytes)",
                 False,
                 repr(list_res),
             )
@@ -1104,13 +1104,13 @@ async def run_verification() -> int:
             sha = str(dl_res.get("sha256") or "")
             add_check(
                 checks,
-                "Download: f_get_start announces size 262144",
+                f"Download: f_get_start announces size {PAYLOAD_SIZE}",
                 start.get("size") == PAYLOAD_SIZE,
                 f"start={json.dumps(start)}",
             )
             add_check(
                 checks,
-                "Download: received 262144 bytes (f_get_end size matches)",
+                f"Download: received {PAYLOAD_SIZE} bytes (f_get_end size matches)",
                 received == PAYLOAD_SIZE
                 and blob_size == PAYLOAD_SIZE
                 and end.get("size") in (None, PAYLOAD_SIZE),
@@ -1123,8 +1123,8 @@ async def run_verification() -> int:
                 f"browser_sha256={sha} expected={expected_sha}",
             )
         else:
-            add_check(checks, "Download: f_get_start announces size 262144", False, repr(dl_res))
-            add_check(checks, "Download: received 262144 bytes (f_get_end size matches)", False, "skipped")
+            add_check(checks, f"Download: f_get_start announces size {PAYLOAD_SIZE}", False, repr(dl_res))
+            add_check(checks, f"Download: received {PAYLOAD_SIZE} bytes (f_get_end size matches)", False, "skipped")
             add_check(checks, "Download: in-browser SHA-256 matches byte-for-byte", False, "skipped")
 
         # ---- Test 4: Path traversal security ----
