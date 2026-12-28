@@ -1358,6 +1358,169 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   text-align: center;
 }
 
+/* ---------- Tablet screenshot -> host clipboard popover ---------- */
+
+.clip-img-panel {
+  position: absolute;
+  top: calc(12px + var(--safe-top));
+  right: calc(12px + var(--safe-right));
+  width: min(332px, calc(100vw - 24px));
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--surface-float);
+  border: 1px solid var(--line-subtle);
+  border-top: 3px solid var(--warm-brand);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.cip-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cip-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cip-kicker {
+  color: var(--warm-text);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.cip-sub {
+  color: var(--ink-secondary);
+  font-size: 11px;
+}
+
+.cip-paste-box {
+  min-height: 76px;
+  max-height: 110px;
+  overflow: hidden;
+  padding: 14px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: var(--bg-canvas);
+  border: 1.5px dashed var(--line-strong);
+  border-radius: var(--radius-md);
+  color: var(--ink-primary);
+  font-size: 14px;
+  line-height: 1.4;
+  outline: none;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: manipulation;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.cip-paste-box:empty::before {
+  content: attr(data-placeholder);
+  color: var(--ink-muted);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.cip-paste-box:focus,
+.cip-paste-box.drag-over {
+  background: var(--warm-wash);
+  border-color: var(--warm-brand);
+}
+
+.cip-actions {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.cip-pick-btn {
+  flex: 1 1 auto;
+  padding: 10px 12px;
+  font-size: 13px;
+  touch-action: manipulation;
+}
+
+.cip-read-btn {
+  background: var(--blue-wash);
+  border: 1px solid var(--blue-border);
+  border-radius: var(--radius-md);
+  padding: 0 11px;
+  color: var(--blue-deep);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: border-color var(--ease), background var(--ease), color var(--ease);
+}
+
+.cip-read-btn:hover {
+  border-color: var(--blue-main);
+}
+
+.cip-read-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cip-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.cip-check input {
+  accent-color: var(--warm-brand);
+  width: 15px;
+  height: 15px;
+}
+
+.cip-status {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--line-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.cip-status.ok {
+  border-color: var(--status-ok);
+  color: var(--status-ok);
+}
+
+.cip-status.err {
+  border-color: var(--status-err);
+  color: var(--status-err);
+}
+
 /* ---------- Mobile / iPad tweaks ---------- */
 
 @media (max-width: 640px) {
@@ -1377,6 +1540,12 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
     max-height: 64vh;
   }
   .fp-drop { padding: 14px 12px; }
+  .clip-img-panel {
+    left: calc(10px + var(--safe-left));
+    right: calc(10px + var(--safe-right));
+    width: auto;
+    top: calc(56px + var(--safe-top));
+  }
   .view-bar {
     left: 50%;
     right: auto;

@@ -100,6 +100,18 @@ const els = {
   btnClipSend: $('btnClipSend'),
   btnClipRead: $('btnClipRead'),
 
+  btnClipImage: $('btnClipImage'),
+  btnDockClipImage: $('btnDockClipImage'),
+  btnClipPanelOpen: $('btnClipPanelOpen'),
+  clipImgPanel: $('clipImgPanel'),
+  btnClipImgClose: $('btnClipImgClose'),
+  clipPasteBox: $('clipPasteBox'),
+  btnClipImgRead: $('btnClipImgRead'),
+  clipImagePicker: $('clipImagePicker'),
+  btnClipImgPick: $('btnClipImgPick'),
+  clipImgAutoPaste: $('clipImgAutoPaste'),
+  clipImgStatus: $('clipImgStatus'),
+
   toast: $('toast'),
 };
 
@@ -118,6 +130,7 @@ const TOUCH_WHEEL_SCALE = 6.0;
 const WHEEL_DETENT = 120;
 const WHEEL_ACCUM_STEP = 60;
 const VIEW_PREF_PREFIX = 'campusdesk.viewMode.';
+const CLIP_IMG_AUTO_PASTE_KEY = 'campusdesk.clipImgAutoPaste';
 
 const state = {
   ws: null,
@@ -219,6 +232,10 @@ const state = {
   activeUpload: null,
   activeDownload: null,
   uploadQueue: [],
+
+  clipImgPanelOpen: false,
+  clipImgAutoPaste: false,
+  clipImgBusy: false,
 };
 
 /* =========================================================================
@@ -2842,6 +2859,7 @@ function normalizeWheelDelta(delta, deltaMode) {
 function onWheel(e) {
   if (!state.inSession) return;
   if (isFilePanelTarget(e.target)) return;
+  if (isClipImgPanelTarget(e.target)) return;
   if (isViewUiTarget(e.target)) return;
   if (e.ctrlKey && e.altKey) {
     e.preventDefault();
@@ -2892,6 +2910,7 @@ function onWheel(e) {
 
 function onPointerDown(e) {
   if (!state.inSession) return;
+  if (isClipImgPanelTarget(e.target)) return;
   if (isViewUiTarget(e.target)) return;
   if (focusClipSyncPending) {
     focusClipSyncPending = false;
@@ -3037,6 +3056,10 @@ function isFilePanelTarget(target) {
   return !!(active && els.filePanel.contains(active));
 }
 
+function isClipImgPanelTarget(target) {
+  return Boolean(els.clipImgPanel && target && els.clipImgPanel.contains(target));
+}
+
 function isBrowserLocalShortcut(e, code) {
   if (code === 'F11') return true;
   if (
@@ -3057,7 +3080,13 @@ function onKeyDown(e) {
   const code = e.code || e.key || '';
   if (code === 'ControlLeft' || code === 'ControlRight') state.ctrlHeldPhysical = true;
   if (e.target === els.pasteCatcher) return;
+  if (state.clipImgPanelOpen && code === 'Escape') {
+    e.preventDefault();
+    setClipImgPanelOpen(false);
+    return;
+  }
   if (isFilePanelTarget(e.target)) return;
+  if (isClipImgPanelTarget(e.target)) return;
   if (isViewUiTarget(e.target)) return;
   if (els.remoteVideo.srcObject && els.remoteVideo.paused) {
     els.remoteVideo.play().catch(() => {});
@@ -3120,6 +3149,7 @@ function onKeyUp(e) {
     return;
   }
   if (isFilePanelTarget(e.target)) return;
+  if (isClipImgPanelTarget(e.target)) return;
   if (isViewUiTarget(e.target)) return;
   if (e.target === els.liveKeyInput) return;
   if (isEditableTarget(e.target)) return;
@@ -4043,28 +4073,74 @@ function fnv1a32Bytes(bytes) {
   return (h >>> 0).toString(16);
 }
 
+const CLIP_IMG_MAX_PNG_BYTES = 24 * 1024 * 1024;
+
 async function ensurePngBytes(blob) {
   if (!blob) return null;
   if (blob.type === 'image/png') {
-    return new Uint8Array(await blob.arrayBuffer());
+    const direct = new Uint8Array(await blob.arrayBuffer());
+    if (direct.length <= CLIP_IMG_MAX_PNG_BYTES) return direct;
   }
   let bitmap = null;
+  let objectUrl = '';
   try {
-    bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width || 1;
-    canvas.height = bitmap.height || 1;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('canvas 2d unavailable');
-    ctx.drawImage(bitmap, 0, 0);
-    const pngBlob = await new Promise((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))),
-        'image/png'
-      );
-    });
-    return new Uint8Array(await pngBlob.arrayBuffer());
+    try {
+      bitmap = await createImageBitmap(blob);
+    } catch (err) {
+      bitmap = null;
+    }
+    let source = bitmap;
+    let srcW = 0;
+    let srcH = 0;
+    if (bitmap) {
+      srcW = bitmap.width || 1;
+      srcH = bitmap.height || 1;
+    } else {
+      objectUrl = URL.createObjectURL(blob);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('image decode failed'));
+        el.src = objectUrl;
+      });
+      source = img;
+      srcW = img.naturalWidth || img.width || 1;
+      srcH = img.naturalHeight || img.height || 1;
+    }
+    let scale = 1;
+    let bytes = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('canvas 2d unavailable');
+      if (scale < 1) {
+        ctx.imageSmoothingEnabled = true;
+        if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+      }
+      ctx.drawImage(source, 0, 0, w, h);
+      const pngBlob = await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))),
+          'image/png'
+        );
+      });
+      bytes = new Uint8Array(await pngBlob.arrayBuffer());
+      if (bytes.length <= CLIP_IMG_MAX_PNG_BYTES) return bytes;
+      scale *= 0.65;
+    }
+    return bytes && bytes.length <= CLIP_IMG_MAX_PNG_BYTES ? bytes : null;
   } finally {
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch (err) {
+        /* ignore */
+      }
+    }
     if (bitmap && typeof bitmap.close === 'function') {
       try {
         bitmap.close();
@@ -4267,13 +4343,16 @@ function sendClipboardImageToHost(pngBytes, timeoutMs = 4000) {
 
 async function syncClipboardPayload(payload, options = {}) {
   const silent = Boolean(options && options.silent);
+  const force = Boolean(options && options.force);
   const text = payload && typeof payload.text === 'string' ? payload.text : '';
   const imageBlob = payload && payload.imageBlob ? payload.imageBlob : null;
 
   if (imageBlob) {
-    if (state.clipSyncBusy) return { synced: false };
+    if (state.clipSyncBusy) {
+      return { synced: false, error: '剪贴板正在同步，请稍候再试' };
+    }
     if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
-      return { synced: false };
+      return { synced: false, error: '控制通道尚未就绪，请稍候再试' };
     }
     state.clipSyncBusy = true;
     try {
@@ -4281,49 +4360,115 @@ async function syncClipboardPayload(payload, options = {}) {
       try {
         pngBytes = await ensurePngBytes(imageBlob);
       } catch (err) {
-        return { synced: false };
+        return { synced: false, error: '图片转换失败，请重试' };
       }
-      if (!pngBytes || !pngBytes.length) return { synced: false };
+      if (!pngBytes || !pngBytes.length) {
+        return { synced: false, error: '图片转换失败或文件过大，请重试' };
+      }
       const sig = 'i:' + pngBytes.length + ':' + fnv1a32Bytes(pngBytes);
-      if (sig === state.lastLocalClipSig) return { synced: false };
+      if (!force && sig === state.lastLocalClipSig) {
+        return { synced: false, error: '图片与上次相同' };
+      }
       const res = await sendClipboardImageToHost(pngBytes);
       if (res && res.ok) {
         state.lastLocalClipSig = sig;
         if (!silent) {
           showToast(`已同步本机截图 → 被控端 (${res.w}×${res.h})`, 'ok', 2000);
         }
-        return { synced: true };
+        return { synced: true, kind: 'image', w: res.w, h: res.h };
       }
-      return { synced: false };
+      return {
+        synced: false,
+        error: (res && (res.message || res.error)) || '发送失败',
+      };
     } finally {
       state.clipSyncBusy = false;
     }
   }
 
   if (typeof text === 'string' && text.length > 0) {
-    if (text === state.lastRemoteClipText) return { synced: false };
+    if (!force && text === state.lastRemoteClipText) return { synced: false };
     const sig = 't:' + text.length + ':' + fnv1a32(text);
-    if (sig === state.lastLocalClipSig) return { synced: false };
+    if (!force && sig === state.lastLocalClipSig) return { synced: false };
+    if (state.clipSyncBusy) {
+      return { synced: false, error: '剪贴板正在同步，请稍候再试' };
+    }
     if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
-      return { synced: false };
+      return { synced: false, error: '控制通道尚未就绪，请稍候再试' };
     }
     state.clipSyncBusy = true;
     try {
       const res = await sendClipboardTextWithAck(text);
+      if (force && (!res || res.ok !== true)) {
+        return {
+          synced: false,
+          error: (res && (res.message || res.error)) || '发送失败',
+        };
+      }
       state.lastLocalClipSig = sig;
       if (!silent && res && res.ok) {
         showToast('已同步本机文字 → 被控端', 'ok', 1500);
       }
-      return { synced: true };
+      return { synced: true, kind: 'text' };
     } finally {
       state.clipSyncBusy = false;
     }
   }
 
-  return { synced: false };
+  return {
+    synced: false,
+    error: !imageBlob && !text ? '剪贴板里没有检测到图片或文字' : '发送失败',
+  };
 }
 
-async function tryAutoReadLocalClipboard(silent = true) {
+async function readLocalClipboardContent() {
+  let text = '';
+  let imageBlob = null;
+  if (!navigator.clipboard) return { imageBlob, text };
+  if (typeof navigator.clipboard.read === 'function') {
+    const items = await navigator.clipboard.read();
+    for (const item of items || []) {
+      if (!item || !Array.isArray(item.types)) continue;
+      const imageType = item.types.find(
+        (t) => typeof t === 'string' && t.startsWith('image/')
+      );
+      if (!imageType) continue;
+      let blob = null;
+      try {
+        blob = await item.getType(imageType);
+        if (imageType !== 'image/png' && item.types.includes('image/png')) {
+          const pngBlob = await item.getType('image/png');
+          if (pngBlob) blob = pngBlob;
+        }
+      } catch (err) {
+        blob = null;
+      }
+      if (blob) {
+        imageBlob = blob;
+        break;
+      }
+    }
+    if (!imageBlob) {
+      for (const item of items || []) {
+        if (!item || !Array.isArray(item.types)) continue;
+        if (!item.types.includes('text/plain')) continue;
+        try {
+          const blob = await item.getType('text/plain');
+          text = await blob.text();
+        } catch (err) {
+          text = '';
+        }
+        if (text) break;
+      }
+    }
+  }
+  if (!imageBlob && !text && typeof navigator.clipboard.readText === 'function') {
+    text = await navigator.clipboard.readText();
+  }
+  return { imageBlob, text };
+}
+
+async function tryAutoReadLocalClipboard(silent = true, force = false) {
   if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
     return { synced: false };
   }
@@ -4333,52 +4478,178 @@ async function tryAutoReadLocalClipboard(silent = true) {
   let text = '';
   let imageBlob = null;
   try {
-    if (typeof navigator.clipboard.read === 'function') {
-      const items = await navigator.clipboard.read();
-      for (const item of items || []) {
-        if (!item || !Array.isArray(item.types)) continue;
-        const imageType = item.types.find(
-          (t) => typeof t === 'string' && t.startsWith('image/')
-        );
-        if (!imageType) continue;
-        let blob = null;
-        try {
-          blob = await item.getType(imageType);
-          if (imageType !== 'image/png' && item.types.includes('image/png')) {
-            const pngBlob = await item.getType('image/png');
-            if (pngBlob) blob = pngBlob;
-          }
-        } catch (err) {
-          blob = null;
-        }
-        if (blob) {
-          imageBlob = blob;
-          break;
-        }
-      }
-      if (!imageBlob) {
-        for (const item of items || []) {
-          if (!item || !Array.isArray(item.types)) continue;
-          if (!item.types.includes('text/plain')) continue;
-          try {
-            const blob = await item.getType('text/plain');
-            text = await blob.text();
-          } catch (err) {
-            text = '';
-          }
-          if (text) break;
-        }
-      }
-    }
-    if (!imageBlob && !text && typeof navigator.clipboard.readText === 'function') {
-      text = await navigator.clipboard.readText();
-    }
+    const content = await readLocalClipboardContent();
+    imageBlob = content.imageBlob;
+    text = content.text;
   } catch (err) {
     return { synced: false };
   }
 
   if (!imageBlob && (!text || !text.length)) return { synced: false };
-  return syncClipboardPayload({ text, imageBlob }, { silent });
+  return syncClipboardPayload({ text, imageBlob }, { silent, force });
+}
+
+let clipPasteIgnoreInputUntil = 0;
+
+function isImageClipboardFile(file) {
+  if (!file) return false;
+  if (typeof file.type === 'string' && file.type.startsWith('image/')) return true;
+  const name = typeof file.name === 'string' ? file.name : '';
+  return /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(name);
+}
+
+function setClipImgStatus(msg, kind = '') {
+  if (!els.clipImgStatus) return;
+  if (!msg) {
+    els.clipImgStatus.textContent = '';
+    els.clipImgStatus.classList.add('hidden');
+    els.clipImgStatus.classList.remove('ok', 'err');
+    return;
+  }
+  els.clipImgStatus.textContent = msg;
+  els.clipImgStatus.classList.remove('hidden');
+  els.clipImgStatus.classList.remove('ok', 'err');
+  if (kind === 'ok' || kind === 'err') els.clipImgStatus.classList.add(kind);
+}
+
+function setClipImgBusy(busy) {
+  state.clipImgBusy = Boolean(busy);
+  if (els.btnClipImgPick) els.btnClipImgPick.disabled = state.clipImgBusy;
+  if (els.btnClipImgRead) els.btnClipImgRead.disabled = state.clipImgBusy;
+}
+
+function setClipImgPanelOpen(open) {
+  const willOpen = Boolean(open);
+  if (willOpen && !state.inSession) return;
+  const wasOpen = state.clipImgPanelOpen;
+  state.clipImgPanelOpen = willOpen;
+  if (els.clipImgPanel) els.clipImgPanel.classList.toggle('hidden', !willOpen);
+  if (els.btnClipImage) els.btnClipImage.classList.toggle('active', willOpen);
+  if (els.btnDockClipImage) els.btnDockClipImage.classList.toggle('active', willOpen);
+  if (willOpen) {
+    if (state.filePanelOpen) setFilePanelOpen(false);
+    if (els.clipPasteBox) els.clipPasteBox.innerHTML = '';
+    setClipImgStatus('');
+    return;
+  }
+  if (els.clipPasteBox) {
+    if (document.activeElement === els.clipPasteBox) {
+      try {
+        els.clipPasteBox.blur();
+      } catch (err) {
+        /* ignore */
+      }
+    }
+    els.clipPasteBox.innerHTML = '';
+  }
+  if (wasOpen) {
+    if (state.liveKeyboard && els.liveKeyInput) {
+      try {
+        els.liveKeyInput.focus({ preventScroll: true });
+      } catch (err) {
+        /* ignore */
+      }
+    } else if (els.inputLayer) {
+      try {
+        els.inputLayer.focus({ preventScroll: true });
+      } catch (err) {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function toggleClipImgPanel() {
+  setClipImgPanelOpen(!state.clipImgPanelOpen);
+}
+
+async function pushTabletClipPayload({ imageBlob, text } = {}, sourceLabel = '') {
+  void sourceLabel;
+  if (state.clipImgBusy) return;
+  if (!state.inSession || !state.ctrlDC || state.ctrlDC.readyState !== 'open') {
+    const msg = '连接尚未就绪，请稍候再试';
+    setClipImgStatus(msg, 'err');
+    showToast(msg, 'error', 3000);
+    return;
+  }
+  if (imageBlob && (!state.fileDC || state.fileDC.readyState !== 'open')) {
+    const msg = '文件通道尚未就绪，请稍候再试';
+    setClipImgStatus(msg, 'err');
+    showToast(msg, 'error', 3000);
+    return;
+  }
+  if (state.activeUpload || state.activeDownload) {
+    const msg = '正在传输文件，请稍候再试';
+    setClipImgStatus(msg, 'err');
+    showToast(msg, 'error', 3000);
+    return;
+  }
+  setClipImgBusy(true);
+  setClipImgStatus(
+    imageBlob ? '正在转换并写入被控端剪贴板…' : '正在写入被控端剪贴板…'
+  );
+  try {
+    const res = await syncClipboardPayload(
+      { imageBlob, text },
+      { silent: true, force: true }
+    );
+    if (res && res.synced) {
+      const autoPaste = Boolean(state.clipImgAutoPaste);
+      const kind = res.kind || (imageBlob ? 'image' : 'text');
+      let msg = '';
+      if (kind === 'image') {
+        if (res.w && res.h) {
+          msg = autoPaste
+            ? `已写入剪贴板并粘贴 (${res.w}×${res.h})`
+            : `已写入被控端剪贴板 (${res.w}×${res.h}) — 可 Ctrl+V 粘贴`;
+        } else {
+          msg = autoPaste ? '已写入剪贴板并粘贴' : '已写入被控端剪贴板';
+        }
+      } else {
+        msg = autoPaste ? '已写入文字并粘贴' : '已写入被控端剪贴板';
+      }
+      setClipImgPanelOpen(false);
+      setClipImgStatus('');
+      showToast(msg, 'ok', 2600);
+      if (autoPaste) {
+        setTimeout(() => {
+          sendRemotePasteCombo();
+        }, 60);
+      }
+    } else {
+      const msg = (res && res.error) || '发送失败，请重试';
+      setClipImgStatus(msg, 'err');
+      showToast(msg, 'error', 3000);
+    }
+  } catch (err) {
+    const msg = (err && err.message) || '发送失败，请重试';
+    setClipImgStatus(msg, 'err');
+    showToast(msg, 'error', 3000);
+  } finally {
+    setClipImgBusy(false);
+  }
+}
+
+async function readClipboardForPanel() {
+  if (state.clipImgBusy) return;
+  let content = null;
+  if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+    try {
+      content = await readLocalClipboardContent();
+    } catch (err) {
+      content = null;
+    }
+  }
+  const imageBlob = content && content.imageBlob ? content.imageBlob : null;
+  const text = content && typeof content.text === 'string' ? content.text : '';
+  if (!imageBlob && (!text || !text.trim())) {
+    setClipImgStatus('读取失败或剪贴板为空，可直接点上方粘贴框粘贴', 'err');
+    return;
+  }
+  await pushTabletClipPayload(
+    { imageBlob, text: imageBlob ? '' : text },
+    'read'
+  );
 }
 
 function sendRemotePasteCombo() {
@@ -4451,6 +4722,11 @@ function resetClipboardSyncState() {
   state.clipSyncBusy = false;
   state.ctrlHeldPhysical = false;
   focusClipSyncPending = false;
+  setClipImgPanelOpen(false);
+  setClipImgBusy(false);
+  if (els.clipPasteBox) els.clipPasteBox.innerHTML = '';
+  setClipImgStatus('');
+  clipPasteIgnoreInputUntil = 0;
 }
 
 async function copyTextToLocalClipboard(text) {
@@ -4708,6 +4984,7 @@ function setFilePanelOpen(open) {
   els.filePanel.classList.toggle('hidden', !willOpen);
   els.btnFiles.classList.toggle('active', willOpen);
   if (willOpen) {
+    if (state.clipImgPanelOpen) setClipImgPanelOpen(false);
     renderFileList();
     requestFileList(false);
   } else if (els.fileDropZone) {
@@ -5814,6 +6091,207 @@ function wireEvents() {
     }
   });
 
+  /* Clipboard image panel (tablet screenshot -> host clipboard) */
+  if (els.clipImgPanel) {
+    const stopClipImgPanelEvent = (e) => e.stopPropagation();
+    els.clipImgPanel.addEventListener('keydown', (e) => {
+      if ((e.code || e.key) === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setClipImgPanelOpen(false);
+        return;
+      }
+      e.stopPropagation();
+    });
+    for (const type of [
+      'pointerdown',
+      'pointerup',
+      'pointermove',
+      'pointercancel',
+      'mousedown',
+      'mouseup',
+      'mousemove',
+      'click',
+      'dblclick',
+      'contextmenu',
+      'wheel',
+      'touchstart',
+      'touchmove',
+      'touchend',
+      'touchcancel',
+      'keyup',
+      'keypress',
+    ]) {
+      els.clipImgPanel.addEventListener(type, stopClipImgPanelEvent, {
+        passive: type !== 'wheel' && type !== 'touchstart' && type !== 'touchmove',
+      });
+    }
+  }
+  if (els.btnClipImage) {
+    els.btnClipImage.addEventListener('click', () => {
+      toggleClipImgPanel();
+      if (els.btnClipImage) els.btnClipImage.blur();
+    });
+  }
+  if (els.btnDockClipImage) {
+    els.btnDockClipImage.addEventListener('click', (e) => {
+      e.preventDefault();
+      toggleClipImgPanel();
+    });
+  }
+  if (els.btnClipPanelOpen) {
+    els.btnClipPanelOpen.addEventListener('click', () => {
+      setClipImgPanelOpen(true);
+      if (els.btnClipPanelOpen) els.btnClipPanelOpen.blur();
+    });
+  }
+  if (els.btnClipImgClose) {
+    els.btnClipImgClose.addEventListener('click', () => setClipImgPanelOpen(false));
+  }
+  if (els.btnClipImgPick) {
+    els.btnClipImgPick.addEventListener('click', () => {
+      if (!state.clipImgBusy && els.clipImagePicker) {
+        els.clipImagePicker.click();
+      }
+    });
+  }
+  if (els.clipImagePicker) {
+    els.clipImagePicker.addEventListener('click', (e) => e.stopPropagation());
+    els.clipImagePicker.addEventListener('change', () => {
+      const file = els.clipImagePicker.files && els.clipImagePicker.files[0];
+      els.clipImagePicker.value = '';
+      if (file) pushTabletClipPayload({ imageBlob: file });
+    });
+  }
+  if (els.btnClipImgRead) {
+    els.btnClipImgRead.addEventListener('click', () => {
+      readClipboardForPanel();
+    });
+  }
+  if (els.clipImgAutoPaste) {
+    els.clipImgAutoPaste.addEventListener('change', () => {
+      state.clipImgAutoPaste = Boolean(els.clipImgAutoPaste.checked);
+      try {
+        localStorage.setItem(
+          CLIP_IMG_AUTO_PASTE_KEY,
+          state.clipImgAutoPaste ? '1' : '0'
+        );
+      } catch (err) {
+        /* storage unavailable */
+      }
+    });
+  }
+  if (els.clipPasteBox) {
+    els.clipPasteBox.addEventListener('paste', (ev) => {
+      ev.stopPropagation();
+      clipPasteIgnoreInputUntil = performance.now() + 600;
+      if (state.clipImgBusy) return;
+      const cd = ev.clipboardData;
+      let imageBlob = null;
+      let text = '';
+      try {
+        if (cd && cd.items && cd.items.length) {
+          for (const item of cd.items) {
+            if (
+              item &&
+              typeof item.type === 'string' &&
+              item.type.startsWith('image/')
+            ) {
+              const f =
+                typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+              if (f) {
+                imageBlob = f;
+                break;
+              }
+            }
+          }
+        }
+        if (!imageBlob && cd && cd.files && cd.files.length) {
+          for (const f of Array.from(cd.files)) {
+            if (isImageClipboardFile(f)) {
+              imageBlob = f;
+              break;
+            }
+          }
+        }
+        if (!imageBlob && cd && typeof cd.getData === 'function') {
+          text = cd.getData('text/plain') || '';
+        }
+      } catch (err) {
+        /* ignore */
+      }
+      if (imageBlob || text) {
+        ev.preventDefault();
+        els.clipPasteBox.innerHTML = '';
+        pushTabletClipPayload({ imageBlob, text });
+        return;
+      }
+      setTimeout(async () => {
+        if (!els.clipPasteBox) return;
+        const img = els.clipPasteBox.querySelector('img');
+        const fallbackText = (els.clipPasteBox.innerText || '').trim();
+        els.clipPasteBox.innerHTML = '';
+        if (img && img.src) {
+          try {
+            const resp = await fetch(img.src);
+            const blob = await resp.blob();
+            await pushTabletClipPayload({ imageBlob: blob });
+          } catch (err) {
+            setClipImgStatus('读取剪贴板图片失败，请重试', 'err');
+          }
+        } else if (fallbackText) {
+          await pushTabletClipPayload({ text: fallbackText });
+        } else {
+          setClipImgStatus('剪贴板里没有检测到图片或文字', 'err');
+        }
+      }, 50);
+    });
+    els.clipPasteBox.addEventListener('input', () => {
+      if (!els.clipPasteBox || state.clipImgBusy) return;
+      if (performance.now() < clipPasteIgnoreInputUntil) return;
+      const img = els.clipPasteBox.querySelector('img');
+      if (!img || !img.src) return;
+      const src = img.src;
+      els.clipPasteBox.innerHTML = '';
+      clipPasteIgnoreInputUntil = performance.now() + 600;
+      (async () => {
+        try {
+          const resp = await fetch(src);
+          const blob = await resp.blob();
+          await pushTabletClipPayload({ imageBlob: blob });
+        } catch (err) {
+          setClipImgStatus('读取图片失败，请重试', 'err');
+        }
+      })();
+    });
+    els.clipPasteBox.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.clipPasteBox) els.clipPasteBox.classList.add('drag-over');
+    });
+    els.clipPasteBox.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.clipPasteBox) els.clipPasteBox.classList.add('drag-over');
+    });
+    els.clipPasteBox.addEventListener('dragleave', () => {
+      if (els.clipPasteBox) els.clipPasteBox.classList.remove('drag-over');
+    });
+    els.clipPasteBox.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (els.clipPasteBox) els.clipPasteBox.classList.remove('drag-over');
+      const dt = e.dataTransfer;
+      const files = dt && dt.files ? Array.from(dt.files) : [];
+      const file = files.find((f) => isImageClipboardFile(f));
+      if (file) {
+        pushTabletClipPayload({ imageBlob: file });
+      } else if (files.length) {
+        setClipImgStatus('仅支持图片文件', 'err');
+      }
+    });
+  }
+
   /* Clipboard push */
   els.btnClipSend.addEventListener('click', () => {
     pushClipboardText(els.clipInput.value);
@@ -5828,21 +6306,28 @@ function wireEvents() {
     }
   });
   els.btnClipRead.addEventListener('click', async () => {
-    try {
-      if (!navigator.clipboard || !navigator.clipboard.readText) {
-        throw new Error('unsupported');
+    let synced = false;
+    if (navigator.clipboard) {
+      try {
+        const res = await tryAutoReadLocalClipboard(false, true);
+        synced = Boolean(res && res.synced);
+      } catch (err) {
+        synced = false;
       }
-      const text = await navigator.clipboard.readText();
-      els.clipInput.value = text || '';
-      if (text) {
-        pushClipboardText(text);
-        els.clipInput.value = '';
-      } else {
-        showToast('Local clipboard is empty');
+    }
+    if (!synced) {
+      showToast(
+        navigator.clipboard
+          ? '读取失败或剪贴板为空 — 请粘贴到剪贴板图片面板或输入框'
+          : '剪贴板读取不可用 — 请粘贴到剪贴板图片面板或输入框',
+        'error',
+        3200
+      );
+      if (state.inSession && els.clipImgPanel) {
+        setClipImgPanelOpen(true);
+      } else if (els.clipInput) {
+        els.clipInput.focus();
       }
-    } catch (err) {
-      showToast('Clipboard read blocked — paste manually', 'error');
-      els.clipInput.focus();
     }
     els.btnClipRead.blur();
   });
@@ -6020,6 +6505,22 @@ function init() {
     }
   } catch (err) {
     /* storage unavailable */
+  }
+  try {
+    state.clipImgAutoPaste =
+      localStorage.getItem(CLIP_IMG_AUTO_PASTE_KEY) === '1';
+  } catch (err) {
+    state.clipImgAutoPaste = false;
+  }
+  if (els.clipImgAutoPaste) {
+    els.clipImgAutoPaste.checked = state.clipImgAutoPaste;
+  }
+  if (
+    els.btnClipImgRead &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.read === 'function'
+  ) {
+    els.btnClipImgRead.classList.remove('hidden');
   }
 
   const pairedFromHash = consumePairingHash();
