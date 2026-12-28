@@ -15,7 +15,7 @@
   <script>
     try { if (localStorage.getItem('campusdesk.theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (e) {}
   </script>
-  <link rel="stylesheet" href="/style.css?v=20261225a">
+  <link rel="stylesheet" href="/style.css?v=20261228a">
 </head>
 <body>
   <div id="app">
@@ -49,6 +49,7 @@
           </div>
           <div class="hud-actions">
             <button id="btnMode" class="hud-btn" title="Toggle trackpad / direct touch">Mode: Trackpad</button>
+            <button id="btnRightClick" class="hud-btn" title="Right-click at cursor (also: two-finger tap or long-press)">R-Click</button>
             <button id="btnMonitor" class="hud-btn screen hidden" title="Switch monitor">Screen</button>
             <button id="btnViewMode" class="hud-btn" title="Viewport zoom: Fit / 1:1 / Fill (Ctrl+Alt+Wheel)">View: Fit</button>
             <button id="btnKeyframe" class="hud-btn" title="Request IDR keyframe">Keyframe</button>
@@ -224,6 +225,7 @@
         <button class="key-btn combo-btn" type="button" data-combo="ctrl+c">Ctrl+C</button>
         <button class="key-btn combo-btn" type="button" data-combo="ctrl+v">Ctrl+V</button>
         <button class="key-btn combo-btn" type="button" data-combo="ctrl+s">Ctrl+S</button>
+        <button id="btnDockRightClick" class="key-btn" type="button" title="Right-click at cursor">R-Click</button>
         <button id="btnKeyboardDone" class="key-btn kb-done" type="button">Done / Hide ⌨</button>
       </div>
     </div>
@@ -270,6 +272,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="/app.js?v=20261225a"></script>
+  <script src="/app.js?v=20261228a"></script>
 </body>
 </html>

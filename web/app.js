@@ -46,6 +46,7 @@ const els = {
   btnFullscreen: $('btnFullscreen'),
   btnLiveKeyboard: $('btnLiveKeyboard'),
   btnShortcutsToggle: $('btnShortcutsToggle'),
+  btnRightClick: $('btnRightClick'),
   btnDisconnect: $('btnDisconnect'),
 
   btnViewMode: $('btnViewMode'),
@@ -81,6 +82,7 @@ const els = {
   fileList: $('fileList'),
 
   kbDock: $('kbDock'),
+  btnDockRightClick: $('btnDockRightClick'),
   btnKeyboardDone: $('btnKeyboardDone'),
   liveKeyInput: $('liveKeyInput'),
   pasteCatcher: $('pasteCatcher'),
@@ -108,6 +110,7 @@ const TOUCH_DEVICE =
 const DOUBLE_TAP_MS = 320;
 const TAP_MAX_MS = 260;
 const TAP_MAX_MOVE = 12;
+const LONG_PRESS_MS = 480;
 const TRACKPAD_SENSITIVITY = 1.4;
 const DIRECT_PRESS_DELAY = 70;
 const DIRECT_MOVE_THRESHOLD = 10;
@@ -201,6 +204,13 @@ const state = {
   wsConnectTimer: null,
   offerTimeoutTimer: null,
   webrtcConnectTimer: null,
+  autoReconnectTimer: null,
+  disconnectedGraceTimer: null,
+  healthyResetTimer: null,
+  lastAliveAt: 0,
+  reconnecting: false,
+  autoReconnectCount: 0,
+  pendingHostReconnect: null,
 
   filePanelOpen: false,
   fileMaxBytes: 524288000,
@@ -246,6 +256,7 @@ function setHudConn(status) {
   const map = {
     connected: 'ok',
     connecting: 'warn',
+    reconnecting: 'warn',
     new: 'warn',
     disconnected: 'warn',
     failed: 'err',
@@ -313,6 +324,18 @@ function clearSessionConnectTimers() {
     clearTimeout(state.webrtcConnectTimer);
     state.webrtcConnectTimer = null;
   }
+  if (state.autoReconnectTimer) {
+    clearTimeout(state.autoReconnectTimer);
+    state.autoReconnectTimer = null;
+  }
+  if (state.disconnectedGraceTimer) {
+    clearTimeout(state.disconnectedGraceTimer);
+    state.disconnectedGraceTimer = null;
+  }
+  if (state.healthyResetTimer) {
+    clearTimeout(state.healthyResetTimer);
+    state.healthyResetTimer = null;
+  }
 }
 
 function isRateLimited() {
@@ -351,8 +374,13 @@ function sendWsProbe(timeoutMs = 5000) {
       if (state.ws !== ws) return;
       if (ws.readyState !== WebSocket.OPEN) return;
       showToast('Signaling connection went stale — reconnecting…', 'error', 3200);
-      if (state.inSession && (!state.ctrlDC || state.ctrlDC.readyState !== 'open')) {
+      if (state.inSession && !state.reconnecting && (!state.ctrlDC || state.ctrlDC.readyState !== 'open')) {
         endSession('Signaling timed out — reconnecting…', false);
+      } else if (state.inSession && state.reconnecting && !state.pendingHostReconnect) {
+        state.pendingHostReconnect = {
+          hostId: state.hostId,
+          hostName: state.hostName || state.hostId,
+        };
       }
       clearWsTimers();
       discardWs(ws);
@@ -381,6 +409,11 @@ function startWebrtcConnectTimer() {
     if (!state.inSession) return;
     const ctrlOpen = state.ctrlDC && state.ctrlDC.readyState === 'open';
     if (!ctrlOpen && els.remoteVideo.videoWidth === 0) {
+      if (state.reconnecting) {
+        state.reconnecting = false;
+        scheduleSelfHealReconnect('Reconnect timed out');
+        return;
+      }
       endSession('WebRTC connection timed out — tap Connect to retry', true);
     }
   }, 12000);
@@ -440,6 +473,11 @@ function connectToServer() {
   try {
     ws = new WebSocket(wsUrl());
   } catch (err) {
+    if (state.inSession && state.reconnecting) {
+      state.reconnecting = false;
+      scheduleSelfHealReconnect('Reconnect timed out');
+      return;
+    }
     resetConnectButton('Reconnect');
     setConnectStatus('Unable to open WebSocket', 'err');
     return;
@@ -455,6 +493,11 @@ function connectToServer() {
     if (state.ws !== ws || state.authed) return;
     clearWsTimers();
     discardWs(ws);
+    if (state.inSession && state.reconnecting) {
+      state.reconnecting = false;
+      scheduleSelfHealReconnect('Reconnect timed out');
+      return;
+    }
     resetConnectButton('Reconnect');
     setConnectStatus('Signaling connection timed out — tap Reconnect', 'err');
     showToast('Signaling connection timed out — tap Reconnect', 'error', 3200);
@@ -493,7 +536,16 @@ function connectToServer() {
     state.clientId = null;
     resetConnectButton('Reconnect');
     if (state.inSession) {
-      endSession('Signaling connection closed', false);
+      if (state.reconnecting) {
+        state.pendingHostReconnect = state.pendingHostReconnect || {
+          hostId: state.hostId,
+          hostName: state.hostName || state.hostId,
+        };
+        state.reconnecting = false;
+        scheduleSelfHealReconnect('Signaling connection closed');
+      } else {
+        endSession('Signaling connection closed', false);
+      }
     }
     const rateLimited =
       (ev && ev.code === 4429) ||
@@ -533,6 +585,17 @@ function handleSignal(raw) {
       els.btnConnect.textContent = 'Connected · Reconnect';
       setConnectStatus('Connected — tap Connect on a host below', 'ok');
       updateHosts(msg.hosts || []);
+      if (state.pendingHostReconnect) {
+        const pending = state.pendingHostReconnect;
+        state.pendingHostReconnect = null;
+        if (state.inSession && state.hostId === pending.hostId) {
+          if (state.autoReconnectTimer) {
+            clearTimeout(state.autoReconnectTimer);
+            state.autoReconnectTimer = null;
+          }
+          startHostSessionHandshake(pending.hostId);
+        }
+      }
       break;
 
     case 'host_list':
@@ -671,6 +734,7 @@ function updateHosts(hosts) {
   renderHosts();
   if (
     state.inSession &&
+    !state.reconnecting &&
     state.hostId &&
     !state.hosts.some((h) => h.hostId === state.hostId)
   ) {
@@ -702,6 +766,10 @@ function connectToHost(host) {
   state.monitor = null;
   state.monitors = [];
   state.inSession = true;
+  state.reconnecting = false;
+  state.autoReconnectCount = 0;
+  state.pendingHostReconnect = null;
+  state.lastAliveAt = Date.now();
   state.rtt = null;
   state.fps = 0;
   state.kbps = 0;
@@ -739,11 +807,32 @@ function connectToHost(host) {
   updateHud();
 
   if (!state.configLoaded) loadConfig();
-  sendSignal({ type: 'connect', hostId: host.hostId });
+  startHostSessionHandshake(host.hostId);
+
+  setTimeout(() => {
+    try {
+      els.inputLayer.focus({ preventScroll: true });
+    } catch (err) {
+      /* ignore */
+    }
+  }, 60);
+}
+
+function startHostSessionHandshake(hostId) {
+  if (state.offerTimeoutTimer) {
+    clearTimeout(state.offerTimeoutTimer);
+    state.offerTimeoutTimer = null;
+  }
+  sendSignal({ type: 'connect', hostId });
 
   state.offerTimeoutTimer = setTimeout(() => {
     state.offerTimeoutTimer = null;
-    if (!state.inSession || state.hostId !== host.hostId || state.pc) return;
+    if (!state.inSession || state.hostId !== hostId || state.pc) return;
+    if (state.reconnecting) {
+      state.reconnecting = false;
+      scheduleSelfHealReconnect('Reconnect timed out');
+      return;
+    }
     showToast('No response from host — reconnecting signaling…', 'error', 3200);
     const ws = state.ws;
     endSession('No response from host — reconnecting signaling…', false);
@@ -757,14 +846,6 @@ function connectToHost(host) {
     }
   }, 5000);
   startWebrtcConnectTimer();
-
-  setTimeout(() => {
-    try {
-      els.inputLayer.focus({ preventScroll: true });
-    } catch (err) {
-      /* ignore */
-    }
-  }, 60);
 }
 
 function closePeer() {
@@ -826,6 +907,8 @@ function closePeer() {
   touch.directId = null;
   touch.directPending = false;
   touch.directPressed = false;
+  cancelLongPressTimer();
+  touch.longPressed = false;
   touch.scrollAccumX = 0;
   touch.scrollAccumY = 0;
   resetTouchPinch();
@@ -849,10 +932,15 @@ function endSession(reason, notifyServer = true) {
   state.lastRemoteClipText = '';
   clearStickyModifiers(false);
   closeLiveKeyboard();
+  clearLiveViewportTimers();
 
   state.inSession = false;
   state.hostId = null;
   state.hostName = '';
+  state.reconnecting = false;
+  state.autoReconnectCount = 0;
+  state.pendingHostReconnect = null;
+  state.lastAliveAt = 0;
   state.rtt = null;
   state.fps = 0;
   state.kbps = 0;
@@ -888,6 +976,63 @@ function endSession(reason, notifyServer = true) {
   if (reason) showToast(reason);
 }
 
+function armHealthyResetTimer(pc) {
+  if (state.healthyResetTimer) clearTimeout(state.healthyResetTimer);
+  state.healthyResetTimer = setTimeout(() => {
+    state.healthyResetTimer = null;
+    if (!pc || state.pc !== pc) return;
+    state.autoReconnectCount = 0;
+  }, 10000);
+}
+
+function scheduleSelfHealReconnect(reason) {
+  if (!state.inSession || !state.hostId || state.reconnecting) return;  if (state.autoReconnectCount >= 4) {
+    showToast('Connection lost — tap Disconnect & Connect', 'error', 4500);
+    return;
+  }
+  state.autoReconnectCount += 1;
+  state.reconnecting = true;
+  const hostId = state.hostId;
+  const hostName = state.hostName || hostId;
+  if (state.disconnectedGraceTimer) {
+    clearTimeout(state.disconnectedGraceTimer);
+    state.disconnectedGraceTimer = null;
+  }
+  if (state.healthyResetTimer) {
+    clearTimeout(state.healthyResetTimer);
+    state.healthyResetTimer = null;
+  }
+  if (state.autoReconnectTimer) {
+    clearTimeout(state.autoReconnectTimer);
+    state.autoReconnectTimer = null;
+  }
+  showToast(
+    `Reconnecting to ${hostName} (${state.autoReconnectCount}/4)…`,
+    'warn',
+    3000
+  );
+  setHudConn('reconnecting');
+  closePeer();
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    sendSignal({ type: 'disconnect', hostId });
+  }
+  state.inSession = true;
+  state.hostId = hostId;
+  state.hostName = hostName;
+  state.lastAliveAt = Date.now();
+  const attempt = state.autoReconnectCount;
+  state.autoReconnectTimer = setTimeout(() => {
+    state.autoReconnectTimer = null;
+    if (!state.inSession || state.hostId !== hostId) return;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN && state.authed) {
+      startHostSessionHandshake(hostId);
+    } else {
+      state.pendingHostReconnect = { hostId, hostName };
+      connectToServer();
+    }
+  }, 400 * attempt);
+}
+
 /* =========================================================================
  * WebRTC peer connection (Host-initiated offer)
  * ========================================================================= */
@@ -913,6 +1058,8 @@ function setupDataChannel(channel) {
       if (opened || state.ctrlDC !== channel) return;
       opened = true;
       clearSessionConnectTimers();
+      state.lastAliveAt = Date.now();
+      if (state.pc) armHealthyResetTimer(state.pc);
       sendControl({ t: 'ping', ts: Date.now() });
       startTimers();
       setHudConn('connected');
@@ -1023,15 +1170,39 @@ async function handleOffer(msg) {
     }
   };
 
-  pc.onconnectionstatechange = () => {
+  const onPcStateChange = () => {
     if (state.pc !== pc) return;
-    const st = pc.connectionState;
-    setHudConn(st);
-    if (st === 'connected') clearSessionConnectTimers();
-    if (st === 'failed') {
-      showToast('Peer connection failed', 'error', 3500);
+    const conn = pc.connectionState;
+    const ice = pc.iceConnectionState;
+    setHudConn(conn);
+    if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
+      clearSessionConnectTimers();
+      state.lastAliveAt = Date.now();
+      state.reconnecting = false;
+      armHealthyResetTimer(pc);
+      return;
+    }
+    if (conn === 'failed' || ice === 'failed') {
+      scheduleSelfHealReconnect('Connection lost');
+      return;
+    }
+    if (conn === 'disconnected' || ice === 'disconnected') {
+      if (!state.disconnectedGraceTimer) {
+        state.disconnectedGraceTimer = setTimeout(() => {
+          state.disconnectedGraceTimer = null;
+          if (state.pc !== pc) return;
+          if (
+            pc.connectionState === 'disconnected' ||
+            pc.iceConnectionState === 'disconnected'
+          ) {
+            scheduleSelfHealReconnect('Connection interrupted');
+          }
+        }, 3500);
+      }
     }
   };
+  pc.onconnectionstatechange = onPcStateChange;
+  pc.oniceconnectionstatechange = onPcStateChange;
 
   try {
     await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -1101,6 +1272,7 @@ function handleControlMessage(data) {
 
   switch (msg.t) {
     case 'pong':
+      state.lastAliveAt = Date.now();
       if (typeof msg.ts === 'number') {
         state.rtt = Math.max(0, Date.now() - msg.ts);
       }
@@ -1582,6 +1754,9 @@ async function collectStats() {
     if (!haveFrameDelta && typeof inbound.framesPerSecond === 'number') {
       state.statFps = Math.max(0, Math.round(inbound.framesPerSecond));
     }
+    if (dPackets > 0 || dFramesDecoded > 0) {
+      state.lastAliveAt = Date.now();
+    }
 
     state.statsPrev = {
       time: now,
@@ -1734,6 +1909,16 @@ async function collectStats() {
   }
 
   updateHud();
+
+  if (
+    state.inSession &&
+    state.hostId &&
+    !state.reconnecting &&
+    state.lastAliveAt > 0 &&
+    Date.now() - state.lastAliveAt >= 7000
+  ) {
+    scheduleSelfHealReconnect('Stream stalled');
+  }
 }
 
 /* =========================================================================
@@ -2979,6 +3164,8 @@ const touch = {
   lastTapEnd: 0,
   pendingDrag: false,
   dragTimer: null,
+  longPressTimer: null,
+  longPressed: false,
   directId: null,
   directPending: false,
   directPressed: false,
@@ -3030,6 +3217,13 @@ function cancelDirectTimer() {
   }
 }
 
+function cancelLongPressTimer() {
+  if (touch.longPressTimer) {
+    clearTimeout(touch.longPressTimer);
+    touch.longPressTimer = null;
+  }
+}
+
 function pressDirect() {
   if (!state.inSession || touch.mode !== 'direct' || !touch.directId) return;
   if (touch.directPressed) return;
@@ -3070,6 +3264,8 @@ function handleTouchDown(e) {
 
   // A second finger always initiates two-finger scrolling (Trackpad and Direct).
   if (touch.pointers.size === 2) {
+    cancelLongPressTimer();
+    touch.longPressed = false;
     if (touch.mode === 'drag') return; // ignore extra finger during drag
     if (touch.mode === 'direct') {
       cancelDirectTimer();
@@ -3101,7 +3297,11 @@ function handleTouchDown(e) {
     return;
   }
 
-  if (touch.pointers.size > 2) return;
+  if (touch.pointers.size > 2) {
+    cancelLongPressTimer();
+    touch.longPressed = false;
+    return;
+  }
 
   if (state.touchMode === 'direct') {
     touch.mode = 'direct';
@@ -3124,6 +3324,8 @@ function handleTouchDown(e) {
   if (prevCount === 0 && touch.pendingDrag && now - touch.lastTapEnd <= DOUBLE_TAP_MS) {
     // Double-tap-and-hold: start left-button drag
     cancelDragTimer();
+    cancelLongPressTimer();
+    touch.longPressed = false;
     touch.pendingDrag = false;
     touch.mode = 'drag';
     touch.moved = 0;
@@ -3135,6 +3337,22 @@ function handleTouchDown(e) {
     touch.mode = 'single';
     touch.moved = 0;
     touch.startT = now;
+    touch.longPressed = false;
+    cancelLongPressTimer();
+    touch.longPressTimer = setTimeout(() => {
+      touch.longPressTimer = null;
+      if (
+        state.inSession &&
+        touch.mode === 'single' &&
+        touch.pointers.size === 1 &&
+        touch.moved <= TAP_MAX_MOVE
+      ) {
+        touch.longPressed = true;
+        sendControl({ t: 'mb', b: 2, d: 1 });
+        sendControl({ t: 'mb', b: 2, d: 0 });
+        showToast('Right-click', '', 900);
+      }
+    }, LONG_PRESS_MS);
   }
 }
 
@@ -3163,6 +3381,7 @@ function handleTouchMove(e) {
   if (touch.mode === 'single' || touch.mode === 'drag') {
     if (!pdx && !pdy) return;
     touch.moved += Math.hypot(pdx, pdy);
+    if (touch.moved > TAP_MAX_MOVE) cancelLongPressTimer();
     queueRelMove(pdx * TRACKPAD_SENSITIVITY, pdy * TRACKPAD_SENSITIVITY);
     return;
   }
@@ -3238,6 +3457,7 @@ function handleTouchUp(e) {
   const p = touch.pointers.get(e.pointerId);
   if (!p) return;
   touch.pointers.delete(e.pointerId);
+  cancelLongPressTimer();
   const now = performance.now();
   const isCancel = e.type === 'pointercancel';
 
@@ -3275,19 +3495,23 @@ function handleTouchUp(e) {
   }
 
   if (touch.mode === 'single') {
+    const wasLongPress = touch.longPressed;
+    touch.longPressed = false;
     if (touch.pointers.size === 0) {
-      const dur = now - p.startT;
-      if (!isCancel && dur <= TAP_MAX_MS && touch.moved <= TAP_MAX_MOVE) {
-        // Single-finger tap -> left click
-        sendControl({ t: 'mb', b: 0, d: 1 });
-        sendControl({ t: 'mb', b: 0, d: 0 });
-        touch.lastTapEnd = now;
-        touch.pendingDrag = true;
-        cancelDragTimer();
-        touch.dragTimer = setTimeout(() => {
-          touch.pendingDrag = false;
-          touch.dragTimer = null;
-        }, DOUBLE_TAP_MS);
+      if (!wasLongPress) {
+        const dur = now - p.startT;
+        if (!isCancel && dur <= TAP_MAX_MS && touch.moved <= TAP_MAX_MOVE) {
+          // Single-finger tap -> left click
+          sendControl({ t: 'mb', b: 0, d: 1 });
+          sendControl({ t: 'mb', b: 0, d: 0 });
+          touch.lastTapEnd = now;
+          touch.pendingDrag = true;
+          cancelDragTimer();
+          touch.dragTimer = setTimeout(() => {
+            touch.pendingDrag = false;
+            touch.dragTimer = null;
+          }, DOUBLE_TAP_MS);
+        }
       }
       touch.mode = 'idle';
     }
@@ -3461,6 +3685,20 @@ const live = {
 };
 
 let liveBlurTimer = null;
+let liveViewportTimers = [];
+
+function clearLiveViewportTimers() {
+  for (const timer of liveViewportTimers) clearTimeout(timer);
+  liveViewportTimers = [];
+}
+
+function scheduleLiveViewportSync(delayMs) {
+  const id = setTimeout(() => {
+    liveViewportTimers = liveViewportTimers.filter((t) => t !== id);
+    syncVisualViewport();
+  }, delayMs);
+  liveViewportTimers.push(id);
+}
 
 function resetLiveInput() {
   const el = els.liveKeyInput;
@@ -3491,6 +3729,13 @@ function keepLiveKeyboardFocus() {
   } catch (err) {
     /* ignore */
   }
+}
+
+function triggerRightClickAtCursor() {
+  if (!state.inSession) return;
+  sendControl({ t: 'mb', b: 2, d: 1 });
+  sendControl({ t: 'mb', b: 2, d: 0 });
+  if (state.liveKeyboard) keepLiveKeyboardFocus();
 }
 
 function sendKeyTap(code, vkFallback) {
@@ -3666,6 +3911,9 @@ function syncVisualViewport() {
     els.kbDock.style.bottom = '0px';
     return;
   }
+  if (state.inSession && (window.scrollY !== 0 || window.scrollX !== 0)) {
+    window.scrollTo(0, 0);
+  }
   const layoutH =
     window.innerHeight || document.documentElement.clientHeight || vv.height;
   const vh = Math.max(0, Math.round(vv.height));
@@ -3674,18 +3922,34 @@ function syncVisualViewport() {
     0,
     Math.round(layoutH - vv.height - vv.offsetTop)
   );
-  if (app && vh > 0) {
-    app.style.top = top + 'px';
-    app.style.height = vh + 'px';
-    app.style.bottom = 'auto';
+  const dockVisible =
+    state.liveKeyboard &&
+    els.kbDock &&
+    !els.kbDock.classList.contains('hidden');
+  const dockH = dockVisible
+    ? Math.round(els.kbDock.getBoundingClientRect().height || 46)
+    : 0;
+  if (app) {
+    if (bottomInset > 0 || dockH > 0 || top > 0) {
+      app.style.top = top + 'px';
+      app.style.height = Math.max(120, vh - dockH) + 'px';
+      app.style.bottom = 'auto';
+    } else {
+      app.style.top = '';
+      app.style.height = '';
+      app.style.bottom = '';
+    }
   }
   els.kbDock.style.bottom = bottomInset + 'px';
+  els.kbDock.style.top = 'auto';
+  if (state.inSession) applyViewportTransform();
 }
 
 function openLiveKeyboard() {
   if (!state.inSession) return;
   clearTimeout(liveBlurTimer);
   liveBlurTimer = null;
+  clearLiveViewportTimers();
   state.liveKeyboard = true;
   els.kbDock.classList.remove('hidden');
   els.btnLiveKeyboard.classList.add('active');
@@ -3699,27 +3963,33 @@ function openLiveKeyboard() {
   }
   resetLiveInput();
   syncVisualViewport();
+  scheduleLiveViewportSync(100);
+  scheduleLiveViewportSync(280);
+  scheduleLiveViewportSync(550);
 }
 
 function closeLiveKeyboard() {
+  clearLiveViewportTimers();
+  clearTimeout(liveBlurTimer);
+  liveBlurTimer = null;
   if (!state.liveKeyboard) {
     els.kbDock.classList.add('hidden');
     els.btnLiveKeyboard.classList.remove('active');
+    syncVisualViewport();
     return;
   }
-  clearTimeout(liveBlurTimer);
-  liveBlurTimer = null;
   state.liveKeyboard = false;
   live.composing = false;
   live.justComposed = false;
   live.handled = false;
-  els.kbDock.classList.add('hidden');
-  els.btnLiveKeyboard.classList.remove('active');
   if (document.activeElement === els.liveKeyInput) {
     els.liveKeyInput.blur();
   }
+  els.kbDock.classList.add('hidden');
+  els.btnLiveKeyboard.classList.remove('active');
   resetLiveInput();
   syncVisualViewport();
+  scheduleLiveViewportSync(250);
 }
 
 /* ---------- Clipboard ---------- */
@@ -5098,9 +5368,7 @@ function onAppResume() {
   if (document.visibilityState === 'hidden') return;
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     sendWsProbe(2500);
-    return;
-  }
-  if (
+  } else if (
     !state.ws &&
     !state.inSession &&
     els.tokenInput &&
@@ -5108,6 +5376,18 @@ function onAppResume() {
     !isRateLimited()
   ) {
     connectToServer();
+  }
+  if (state.inSession && state.hostId && !state.reconnecting) {
+    const pc = state.pc;
+    if (
+      !pc ||
+      pc.connectionState === 'disconnected' ||
+      pc.connectionState === 'failed' ||
+      pc.connectionState === 'closed' ||
+      (state.lastAliveAt > 0 && Date.now() - state.lastAliveAt >= 4500)
+    ) {
+      scheduleSelfHealReconnect('Resumed from background');
+    }
   }
 }
 
@@ -5290,6 +5570,18 @@ function wireEvents() {
     if (state.liveKeyboard) closeLiveKeyboard();
     else openLiveKeyboard();
   });
+  if (els.btnRightClick) {
+    els.btnRightClick.addEventListener('click', () => {
+      triggerRightClickAtCursor();
+      els.btnRightClick.blur();
+    });
+  }
+  if (els.btnDockRightClick) {
+    els.btnDockRightClick.addEventListener('click', (e) => {
+      e.preventDefault();
+      triggerRightClickAtCursor();
+    });
+  }
   els.btnKeyboardDone.addEventListener('click', (e) => {
     e.preventDefault();
     closeLiveKeyboard();

@@ -684,7 +684,7 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .live-key-input {
   position: fixed;
   left: 0;
-  bottom: 0;
+  top: 0;
   width: 1px;
   height: 1px;
   padding: 0;
