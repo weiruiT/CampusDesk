@@ -68,6 +68,9 @@ std::atomic<bool> g_running{true};
 std::mutex g_logMutex;
 std::mutex g_diagMutex;
 FILE* g_diagFile = nullptr;
+std::string g_diagPath;
+uint64_t g_diagBytes = 0;
+constexpr uint64_t kMaxDiagLogBytes = 20ull * 1024ull * 1024ull; // 20 MiB rotation cap
 
 BOOL WINAPI ctrlHandler(DWORD type) {
     if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT ||
@@ -93,7 +96,24 @@ void logLine(const char* fmt, ...) {
     std::fflush(stdout);
 }
 
-// Lightweight append-only diagnostic flight recorder (logs/host_diag.log).
+// Lightweight append-only diagnostic flight recorder (logs/host_diag.log)
+// with simple single-backup size rotation so long-running sessions stay bounded.
+void rotateDiagLocked() {
+    if (g_diagPath.empty()) return;
+    if (g_diagFile) {
+        std::fflush(g_diagFile);
+        std::fclose(g_diagFile);
+        g_diagFile = nullptr;
+    }
+    std::error_code ec;
+    const std::string backupPath = g_diagPath + ".1";
+    std::filesystem::remove(backupPath, ec);
+    ec.clear();
+    std::filesystem::rename(g_diagPath, backupPath, ec);
+    g_diagFile = std::fopen(g_diagPath.c_str(), "wb");
+    g_diagBytes = 0;
+}
+
 void diagOpen(const char* path) {
     std::error_code ec;
     std::filesystem::create_directories("logs", ec);
@@ -102,7 +122,17 @@ void diagOpen(const char* path) {
         std::fclose(g_diagFile);
         g_diagFile = nullptr;
     }
-    g_diagFile = std::fopen(path, "ab");
+    g_diagPath = path ? path : "";
+    g_diagBytes = 0;
+    if (g_diagPath.empty()) return;
+    ec.clear();
+    const auto existingSize = std::filesystem::file_size(g_diagPath, ec);
+    if (!ec && existingSize >= kMaxDiagLogBytes) {
+        rotateDiagLocked();
+        return;
+    }
+    g_diagBytes = ec ? 0 : static_cast<uint64_t>(existingSize);
+    g_diagFile = std::fopen(g_diagPath.c_str(), "ab");
 }
 
 void diagClose() {
@@ -124,15 +154,23 @@ void diagWriteLine(const char* fmt, ...) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[2304];
-    std::snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] %s\n",
-                  static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
-                  static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
-                  static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
-                  static_cast<unsigned>(st.wMilliseconds), msg);
+    const int written =
+        std::snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] %s\n",
+                      static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                      static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                      static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                      static_cast<unsigned>(st.wMilliseconds), msg);
+    const size_t lineLen =
+        written > 0 ? std::min<size_t>(static_cast<size_t>(written), sizeof(line) - 1) : 0;
     std::lock_guard<std::mutex> lock(g_diagMutex);
     if (!g_diagFile) return;
+    if (g_diagBytes + lineLen >= kMaxDiagLogBytes) {
+        rotateDiagLocked();
+        if (!g_diagFile) return;
+    }
     std::fputs(line, g_diagFile);
     std::fflush(g_diagFile);
+    g_diagBytes += lineLen;
 }
 
 struct DiagWindow {
@@ -145,6 +183,7 @@ struct DiagWindow {
     uint64_t encEmpty = 0;
     uint64_t sentFrames = 0;
     uint64_t sentKf = 0;
+    uint64_t idleKeepalive = 0;
     uint64_t sentBytes = 0;
     uint64_t maxFrameBytes = 0;
     uint64_t capMsCount = 0;
@@ -1207,8 +1246,12 @@ int main(int argc, char** argv) {
     std::deque<std::string> signalQueue;
     std::atomic<bool> keyframeNeeded{false};
     // Main-thread owned: last keyframe emission time, gating forced keyframes
-    // (PLI/kf) to at most one per 500ms.
+    // (PLI/kf) to at most one per 1000ms to avoid IDR bursts choking decoders.
     Clock::time_point lastKeyframeSentAt{};
+    // Main-thread owned: last emitted video frame time, driving 2 fps idle
+    // keepalive P-frames so Chromium's 3s no-frame PLI watchdog & jitter buffer
+    // never blow up while the desktop is static.
+    Clock::time_point lastVideoSentAt{};
     std::mutex resyncMutex;
     bool resyncPending = false;
     Clock::time_point resyncAt{};
@@ -1819,7 +1862,7 @@ int main(int argc, char** argv) {
         if (!keyframeNeeded.load()) return false;
         const auto now = Clock::now();
         if (lastKeyframeSentAt != Clock::time_point{} &&
-            now - lastKeyframeSentAt < std::chrono::milliseconds(500)) {
+            now - lastKeyframeSentAt < std::chrono::milliseconds(1000)) {
             return false;
         }
         if (!keyframeNeeded.exchange(false)) return false;
@@ -1884,7 +1927,7 @@ int main(int argc, char** argv) {
             "avgCapMs=%.2f maxCapMs=%.2f avgConvMs=%.2f maxConvMs=%.2f "
             "avgEncMs=%.2f maxEncMs=%.2f maxLoopGapMs=%.1f "
             "pliRecv=%llu kfCmdRecv=%llu inputRecv=%llu backpressureDrops=%llu "
-            "nackRecv=%llu rtpSent=%llu maxRtpBytes=%llu",
+            "nackRecv=%llu rtpSent=%llu maxRtpBytes=%llu idleKa=%llu",
             static_cast<unsigned long long>(diagWin.capOk),
             static_cast<unsigned long long>(diagWin.capTimeout),
             static_cast<unsigned long long>(diagWin.capAccessLost),
@@ -1901,7 +1944,8 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(inputRecv),
             static_cast<unsigned long long>(drops), static_cast<unsigned long long>(nackRecv),
             static_cast<unsigned long long>(rtpSent),
-            static_cast<unsigned long long>(maxRtpBytes));
+            static_cast<unsigned long long>(maxRtpBytes),
+            static_cast<unsigned long long>(diagWin.idleKeepalive));
         diagWin = DiagWindow{};
     };
 
@@ -1964,10 +2008,12 @@ int main(int argc, char** argv) {
         }
         const auto sendEnd = Clock::now();
         if (sentTo > 0) {
+            const auto sentAt = Clock::now();
+            lastVideoSentAt = sentAt;
             ++diagWin.sentFrames;
             if (out.keyframe) {
                 ++diagWin.sentKf;
-                lastKeyframeSentAt = Clock::now();
+                lastKeyframeSentAt = sentAt;
             }
             diagWin.sentBytes += out.data.size();
             if (out.data.size() > diagWin.maxFrameBytes) {
@@ -2203,6 +2249,7 @@ int main(int argc, char** argv) {
 
         if (!anyVideo) {
             haveDeadline = false;
+            lastVideoSentAt = Clock::time_point{};
             rtpClock.reset();
             diagWindowActive = false;
             diagLastLoop = Clock::time_point{};
@@ -2276,6 +2323,26 @@ int main(int argc, char** argv) {
                 if (tNow - lastKeyframePendingLog >= std::chrono::seconds(1)) {
                     lastKeyframePendingLog = tNow;
                     logLine("keyframe pending: no captured frame yet, retrying");
+                }
+            } else if (haveCachedFrame && !cachedFrame.empty()) {
+                // Static desktop keepalive: emit a tiny P-frame (~0.5-3 KB) every 500ms
+                // so Chromium's 3s no-frame PLI watchdog stays quiet and the receiver
+                // jitter buffer stays low (~5-15ms) instead of inflating to 1.7-2.0s.
+                const auto idleNow = Clock::now();
+                if (lastVideoSentAt == Clock::time_point{} ||
+                    idleNow - lastVideoSentAt >= std::chrono::milliseconds(500)) {
+                    const auto frameSlotStart = idleNow;
+                    LARGE_INTEGER qpcNow{};
+                    QueryPerformanceCounter(&qpcNow);
+                    if (encodeAndSend(cachedFrame.data(), cachedW, cachedH, cachedStride,
+                                      qpcNow.QuadPart, false)) {
+                        ++diagWin.idleKeepalive;
+                        const auto afterEncode = Clock::now();
+                        const auto scheduledNext = frameSlotStart + frameInterval;
+                        nextFrameDeadline =
+                            (scheduledNext > afterEncode) ? scheduledNext : afterEncode;
+                        haveDeadline = true;
+                    }
                 }
             }
             continue;

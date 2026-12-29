@@ -27,6 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
 LOG_DIR = BASE_DIR / "logs"
 TELEMETRY_LOG = LOG_DIR / "client_telemetry.jsonl"
+MAX_TELEMETRY_LOG_BYTES = 20 * 1024 * 1024  # 20 MiB single-backup rotation cap
 
 DEFAULT_TOKEN = "campusdesk"
 
@@ -414,6 +415,12 @@ class SignalingHub:
         }
         try:
             self.telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                self.telemetry_path.is_file()
+                and self.telemetry_path.stat().st_size >= MAX_TELEMETRY_LOG_BYTES
+            ):
+                backup = self.telemetry_path.with_name(self.telemetry_path.name + ".1")
+                os.replace(self.telemetry_path, backup)
             with self.telemetry_path.open("a", encoding="utf-8") as fh:
                 fh.write(
                     json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -425,7 +432,13 @@ class SignalingHub:
         try:
             if not self.telemetry_path.is_file():
                 return []
-            lines = self.telemetry_path.read_text(encoding="utf-8").splitlines()
+            size = self.telemetry_path.stat().st_size
+            read_bytes = min(size, max(65536, limit * 2048))
+            with self.telemetry_path.open("rb") as fh:
+                if size > read_bytes:
+                    fh.seek(size - read_bytes)
+                    fh.readline()
+                lines = fh.read().decode("utf-8", errors="replace").splitlines()
             return lines[-limit:]
         except OSError:
             return []
