@@ -21,6 +21,8 @@ venv/
 *.crt
 .env
 logs/
+hub_config.json
+*Preconfigured*.zip
 
 # OS / IDE
 .DS_Store
