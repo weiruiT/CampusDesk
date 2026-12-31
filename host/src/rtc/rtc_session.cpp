@@ -158,7 +158,7 @@ private:
 
 } // namespace
 
-RtcSession::RtcSession(std::string clientId, std::vector<std::string> iceServers,
+RtcSession::RtcSession(std::string clientId, std::vector<IceServerConfig> iceServers,
                        Callbacks callbacks, bool verbose)
     : m_clientId(std::move(clientId)), m_iceServers(std::move(iceServers)),
       m_callbacks(std::move(callbacks)), m_verbose(verbose) {}
@@ -219,9 +219,15 @@ bool RtcSession::start() {
         config.mtu = 1200;
         // We add the video track and both DataChannels first, then send a single offer.
         config.disableAutoNegotiation = true;
-        for (const auto& url : m_iceServers) {
-            if (!url.empty()) {
-                config.iceServers.emplace_back(url);
+        for (const auto& entry : m_iceServers) {
+            if (entry.url.empty()) continue;
+            try {
+                rtc::IceServer srv(entry.url);
+                if (!entry.username.empty()) srv.username = entry.username;
+                if (!entry.credential.empty()) srv.password = entry.credential;
+                config.iceServers.push_back(std::move(srv));
+            } catch (const std::exception&) {
+                // Ignore malformed ICE URL so one bad entry cannot break session start.
             }
         }
 

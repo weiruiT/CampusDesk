@@ -48,6 +48,23 @@
 .PARAMETER StunPort
     Built-in RFC 5389 UDP STUN server port (default: 3478; 0 to disable).
 
+.PARAMETER TurnMinPort
+    First UDP port of the built-in TURN relay range (default: 50000; set both
+    TurnMinPort and TurnMaxPort to 0 to disable the relay).
+
+.PARAMETER TurnMaxPort
+    Last UDP port of the built-in TURN relay range (default: 50031).
+
+.PARAMETER NoTurn
+    Disable the built-in TURN relay while keeping STUN enabled.
+
+.PARAMETER HostToken
+    Restricted host-only token for shared/lab PCs. When omitted, a persistent
+    token is loaded from logs\.campusdesk_host_token (auto-generated on first run).
+
+.PARAMETER ResetHostToken
+    Regenerate the stored host-only token in logs\.campusdesk_host_token.
+
 .PARAMETER NoPublicStun
     Do not add the default fallback public STUN server.
 
@@ -76,6 +93,11 @@ param(
     [int]$MaxClients = 2,
     [string]$Stun = "",
     [int]$StunPort = 3478,
+    [int]$TurnMinPort = 50000,
+    [int]$TurnMaxPort = 50031,
+    [switch]$NoTurn,
+    [string]$HostToken = "",
+    [switch]$ResetHostToken,
     [switch]$NoPublicStun,
     [switch]$ResetToken,
     [switch]$NoQr,
@@ -213,6 +235,12 @@ if ($StunPort -lt 0 -or $StunPort -gt 65535) {
     Write-Host ("[ERROR] Invalid -StunPort {0} (expected 0 to disable or 1..65535)." -f $StunPort) -ForegroundColor Red
     exit 1
 }
+if (-not ($TurnMinPort -eq 0 -and $TurnMaxPort -eq 0)) {
+    if ($TurnMinPort -lt 1024 -or $TurnMaxPort -gt 65535 -or $TurnMinPort -gt $TurnMaxPort) {
+        Write-Host ("[ERROR] Invalid -TurnMinPort {0} / -TurnMaxPort {1} (set both to 0 to disable, or 1024 <= min <= max <= 65535)." -f $TurnMinPort, $TurnMaxPort) -ForegroundColor Red
+        exit 1
+    }
+}
 $EffectiveBitrate = if ($Bitrate -gt 0) {
     $Bitrate
 } elseif ($Mode -eq "balanced") {
@@ -234,6 +262,7 @@ $CertPath = Join-Path $Root "server\cert.pem"
 $KeyPath = Join-Path $Root "server\key.pem"
 $LogsDir = Join-Path $Root "logs"
 $TokenFile = Join-Path $LogsDir ".campusdesk_token"
+$HostTokenFile = Join-Path $LogsDir ".campusdesk_host_token"
 
 function New-StrongToken {
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -248,6 +277,7 @@ function New-StrongToken {
 
 function Resolve-AuthToken {
     param([string]$ExplicitToken, [switch]$Reset, [string]$FilePath)
+    $fileName = Split-Path -Leaf $FilePath
     if (-not [string]::IsNullOrWhiteSpace($ExplicitToken)) {
         return [PSCustomObject]@{ Token = $ExplicitToken.Trim(); Source = "cli override" }
     }
@@ -262,13 +292,13 @@ function Resolve-AuthToken {
             $saved = ""
         }
         if (-not [string]::IsNullOrWhiteSpace($saved)) {
-            return [PSCustomObject]@{ Token = $saved; Source = "saved (logs\.campusdesk_token)" }
+            return [PSCustomObject]@{ Token = $saved; Source = ("saved (logs\{0})" -f $fileName) }
         }
     }
     $newToken = New-StrongToken
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($FilePath, $newToken, $utf8NoBom)
-    return [PSCustomObject]@{ Token = $newToken; Source = "auto-generated (saved to logs\.campusdesk_token)" }
+    return [PSCustomObject]@{ Token = $newToken; Source = ("auto-generated (saved to logs\{0})" -f $fileName) }
 }
 
 function Get-BestLanIPv4 {
@@ -301,6 +331,19 @@ function Get-BestLanIPv4 {
 $tokenInfo = Resolve-AuthToken -ExplicitToken $Token -Reset:$ResetToken -FilePath $TokenFile
 $Token = $tokenInfo.Token
 $tokenSource = $tokenInfo.Source
+
+$hostTokenInfo = Resolve-AuthToken -ExplicitToken $HostToken -Reset:$ResetHostToken -FilePath $HostTokenFile
+$ResolvedHostToken = $hostTokenInfo.Token
+$hostTokenSource = $hostTokenInfo.Source
+if ($ResolvedHostToken -eq $Token) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    do {
+        $ResolvedHostToken = New-StrongToken
+    } while ($ResolvedHostToken -eq $Token)
+    [System.IO.File]::WriteAllText($HostTokenFile, $ResolvedHostToken, $utf8NoBom)
+    $hostTokenSource = "auto-generated (regenerated: must differ from master token; saved to logs\.campusdesk_host_token)"
+    Write-Host "[CampusDesk] Host-only token matched the master token; generated a distinct one and saved logs\.campusdesk_host_token." -ForegroundColor Yellow
+}
 
 if (-not (Test-Path -LiteralPath $Python)) {
     Write-Host ("[ERROR] Python virtual environment not found: {0}" -f $Python) -ForegroundColor Red
@@ -354,10 +397,21 @@ $serverArgs = @(
     "--host", "0.0.0.0",
     "--port", [string]$Port,
     "--token", $Token,
+    "--host-token", $ResolvedHostToken,
     "--stun-port", [string]$StunPort
 )
 if ($builtInStunEnabled) {
     $serverArgs += @("--stun-host", $bestLanIp)
+}
+if ($StunPort -gt 0) {
+    if ($NoTurn) {
+        $serverArgs += @("--no-turn")
+    } else {
+        $serverArgs += @("--turn-min-port", [string]$TurnMinPort, "--turn-max-port", [string]$TurnMaxPort)
+        if (-not [string]::IsNullOrWhiteSpace($bestLanIp) -and $bestLanIp -ne "localhost") {
+            $serverArgs += @("--turn-host", $bestLanIp)
+        }
+    }
 }
 if (-not [string]::IsNullOrWhiteSpace($effectiveStun)) {
     $serverArgs += @("--stun", $effectiveStun)
@@ -491,7 +545,8 @@ Write-Host $line -ForegroundColor Cyan
 Write-Host " CampusDesk Launcher" -ForegroundColor Cyan
 Write-Host $line -ForegroundColor Cyan
 Write-Host (" Root        : {0}" -f $Root)
-Write-Host (" Token       : {0}  [{1}]" -f $Token, $tokenSource)
+Write-Host (" Master Token : {0}  [{1}] (full web/client access)" -f $Token, $tokenSource)
+Write-Host (" Host-Only    : {0}  [{1} — safe for lab/shared PCs]" -f $ResolvedHostToken, $hostTokenSource)
 Write-Host (" Max clients : {0}" -f $MaxClients)
 Write-Host (" Listen port : {0}  ({1})" -f $Port, $webScheme.ToUpper())
 Write-Host (" Web scheme  : {0}" -f $webScheme)
@@ -509,12 +564,19 @@ if (-not $ServerOnly) {
         Write-Host "               (use -Mode crisp for full 12000 kbps quality)" -ForegroundColor DarkGray
     }
 }
-if ($builtInStunEnabled) {
-    Write-Host (" Built-in STUN: udp/{0} (advertised host {1})" -f $StunPort, $bestLanIp)
-} elseif ($StunPort -gt 0) {
-    Write-Host (" Built-in STUN: udp/{0} (no LAN IPv4 detected; host auto)" -f $StunPort)
+if ($StunPort -gt 0) {
+    if ($NoTurn) {
+        Write-Host (" Built-in STUN/TURN: udp/{0} (STUN-only; TURN relay disabled by -NoTurn)" -f $StunPort)
+    } else {
+        Write-Host (" Built-in STUN/TURN: udp/{0} + relay udp/{1}-{2} (zero-SSRF signaling whitelist)" -f $StunPort, $TurnMinPort, $TurnMaxPort)
+    }
+    if ($builtInStunEnabled) {
+        Write-Host ("               advertised host {0}" -f $bestLanIp) -ForegroundColor DarkGray
+    } else {
+        Write-Host "               (no LAN IPv4 detected; host auto)" -ForegroundColor DarkGray
+    }
 } else {
-    Write-Host " Built-in STUN: disabled"
+    Write-Host " Built-in STUN/TURN: disabled"
 }
 if ($hasStun) {
     Write-Host (" STUN/TURN   : {0}" -f $Stun)

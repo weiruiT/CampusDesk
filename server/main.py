@@ -9,7 +9,6 @@ import ipaddress
 import json
 import os
 import socket
-import struct
 import sys
 import time
 import uuid
@@ -22,6 +21,25 @@ from typing import Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+try:
+    from server.turn_server import (
+        DEFAULT_TURN_REALM,
+        STUN_MAGIC_COOKIE,
+        StunTurnServer,
+        TurnCredentialFactory,
+        build_stun_binding_response,
+        normalize_ip,
+    )
+except ImportError:
+    from turn_server import (
+        DEFAULT_TURN_REALM,
+        STUN_MAGIC_COOKIE,
+        StunTurnServer,
+        TurnCredentialFactory,
+        build_stun_binding_response,
+        normalize_ip,
+    )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
@@ -53,42 +71,6 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
-
-
-STUN_MAGIC_COOKIE = 0x2112A442
-
-
-def build_stun_binding_response(request: bytes, addr: tuple) -> bytes | None:
-    """Build an RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS."""
-    if len(request) < 20:
-        return None
-    msg_type, _length, cookie = struct.unpack("!HHI", request[:8])
-    if msg_type != 0x0001 or cookie != STUN_MAGIC_COOKIE:
-        return None
-    tx_id = request[8:20]
-
-    try:
-        ip = ipaddress.ip_address(addr[0])
-        port = int(addr[1])
-    except (ValueError, IndexError, TypeError):
-        return None
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    xport = port ^ 0x2112
-    if ip.version == 4:
-        xip = int(ip) ^ STUN_MAGIC_COOKIE
-        value = struct.pack("!BBHI", 0, 0x01, xport, xip)
-    else:
-        mask = struct.pack("!I", STUN_MAGIC_COOKIE) + tx_id
-        xip_bytes = bytes(a ^ b for a, b in zip(ip.packed, mask))
-        value = struct.pack("!BBH", 0, 0x02, xport) + xip_bytes
-
-    return (
-        struct.pack("!HHI12s", 0x0101, 4 + len(value), STUN_MAGIC_COOKIE, tx_id)
-        + struct.pack("!HH", 0x0020, len(value))
-        + value
-    )
 
 
 class StunUdpProtocol(asyncio.DatagramProtocol):
@@ -156,11 +138,19 @@ class SignalingHub:
         ice_servers: list[dict[str, Any]] | None = None,
         telemetry_path: Path | str | None = None,
         rate_limiter: AuthRateLimiter | None = None,
+        host_tokens: set[str] | list[str] | None = None,
+        turn_server: StunTurnServer | None = None,
+        turn_host: str | None = None,
     ):
         self.token = token
         self.ice_servers = ice_servers or []
         self.telemetry_path = Path(telemetry_path) if telemetry_path else TELEMETRY_LOG
         self.rate_limiter = rate_limiter or AuthRateLimiter()
+        self.host_tokens: set[str] = {
+            t.strip() for t in (host_tokens or []) if isinstance(t, str) and t.strip()
+        }
+        self.turn_server = turn_server
+        self.turn_host = turn_host
         self.hosts: dict[str, Conn] = {}
         self.clients: dict[str, Conn] = {}
         self.host_clients: dict[str, set[str]] = {}
@@ -170,6 +160,95 @@ class SignalingHub:
 
     def check_token(self, value: Any) -> bool:
         return isinstance(value, str) and hmac.compare_digest(value, self.token)
+
+    def check_host_token(self, value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        matched = False
+        for candidate in self.host_tokens:
+            if hmac.compare_digest(value, candidate):
+                matched = True
+        return matched
+
+    def allowed_turn_peer_ips(self) -> set[str]:
+        ips: set[str] = set()
+        for conn in list(self.hosts.values()) + list(self.clients.values()):
+            norm = normalize_ip(_client_ip(conn.ws))
+            if norm:
+                ips.add(norm)
+        return ips
+
+    def is_turn_peer_allowed(
+        self, client_ip: str, peer_ip: str, peer_port: int
+    ) -> bool:
+        client_norm = normalize_ip(client_ip)
+        peer_norm = normalize_ip(peer_ip)
+        if not client_norm or not peer_norm:
+            return False
+        if peer_port != 0 and peer_port < 1024:
+            return False
+        try:
+            c_obj = ipaddress.ip_address(client_norm)
+            p_obj = ipaddress.ip_address(peer_norm)
+        except ValueError:
+            return False
+        if p_obj.is_multicast or p_obj.is_unspecified or p_obj.is_link_local:
+            return False
+        if p_obj.is_loopback:
+            return c_obj.is_loopback
+        turn = self.turn_server
+        if turn is not None:
+            adv = normalize_ip(getattr(turn, "relay_advertise_ip", None) or "")
+            if adv and peer_norm == adv:
+                if peer_port == 0:
+                    return True
+                port_range = getattr(turn, "relay_port_range", None)
+                if not port_range:
+                    return False
+                min_p, max_p = port_range
+                return min_p <= peer_port <= max_p
+        return peer_norm in self.allowed_turn_peer_ips()
+
+    def _include_ice_servers(self) -> bool:
+        return self.turn_server is not None or bool(self.ice_servers)
+
+    def ice_servers_for(
+        self, identity: str, ws: WebSocket | None = None
+    ) -> list[dict[str, Any]]:
+        servers = [dict(item) for item in self.ice_servers]
+        turn = self.turn_server
+        if turn is None or not getattr(turn, "port_bound", None):
+            return servers
+        adv_host: str | None = None
+        if ws is not None:
+            headers = getattr(ws, "headers", None)
+            host_hdr = headers.get("host") if headers is not None else None
+            if isinstance(host_hdr, str) and host_hdr.strip():
+                raw = host_hdr.strip()
+                if raw.startswith("["):
+                    end = raw.find("]")
+                    host_part = raw[1:end] if end != -1 else ""
+                elif raw.count(":") == 1:
+                    host_part = raw.rsplit(":", 1)[0]
+                else:
+                    host_part = raw
+                norm_host = normalize_ip(host_part)
+                if norm_host and norm_host in _local_ips_cache():
+                    adv_host = norm_host
+        if not adv_host:
+            adv_host = self.turn_host or getattr(turn, "relay_advertise_ip", None)
+        if not adv_host:
+            return servers
+        username, credential = turn.credential_factory.issue(identity)
+        url_host = f"[{adv_host}]" if ":" in adv_host else adv_host
+        servers.append(
+            {
+                "urls": [f"turn:{url_host}:{turn.port_bound}?transport=udp"],
+                "username": username,
+                "credential": credential,
+            }
+        )
+        return servers
 
     def host_list_payload(self) -> list[dict[str, Any]]:
         return [
@@ -215,12 +294,18 @@ class SignalingHub:
         except Exception:
             pass
 
-    async def _check_auth(self, ws: WebSocket, msg: dict[str, Any]) -> bool:
+    async def _check_auth(
+        self, ws: WebSocket, msg: dict[str, Any], allow_host_token: bool = False
+    ) -> bool:
         ip = _client_ip(ws)
         if wait := self.rate_limiter.retry_after(ip):
             await self.send_rate_limited(ws, wait)
             return False
-        if not self.check_token(msg.get("token")):
+        value = msg.get("token")
+        ok = self.check_token(value)
+        if not ok and allow_host_token and self.check_host_token(value):
+            ok = True
+        if not ok:
             locked = self.rate_limiter.record_failure(ip)
             if locked > 0:
                 await self.send_rate_limited(ws, locked)
@@ -264,7 +349,7 @@ class SignalingHub:
     # ---------- message handlers ----------
 
     async def handle_register(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
-        if not await self._check_auth(ws, msg):
+        if not await self._check_auth(ws, msg, allow_host_token=True):
             return False
 
         host_id = msg.get("hostId")
@@ -301,28 +386,28 @@ class SignalingHub:
                 "type": "registered",
                 "role": "host",
                 "hostId": host_id,
-                "iceServers": self.ice_servers,
+                "iceServers": self.ice_servers_for(f"h-{host_id}", ws),
             },
         )
         await self.broadcast_host_list()
         return True
 
     async def handle_auth(self, ws: WebSocket, conn: Conn, msg: dict[str, Any]) -> bool:
-        if not await self._check_auth(ws, msg):
+        if not await self._check_auth(ws, msg, allow_host_token=False):
             return False
 
         client_id = f"c-{uuid.uuid4()}"
         conn.role = "client"
         conn.conn_id = client_id
         self.clients[client_id] = conn
-        await self.safe_send(
-            conn,
-            {
-                "type": "auth_ok",
-                "clientId": client_id,
-                "hosts": self.host_list_payload(),
-            },
-        )
+        payload: dict[str, Any] = {
+            "type": "auth_ok",
+            "clientId": client_id,
+            "hosts": self.host_list_payload(),
+        }
+        if self._include_ice_servers():
+            payload["iceServers"] = self.ice_servers_for(client_id, ws)
+        await self.safe_send(conn, payload)
         return True
 
     async def handle_connect(self, conn: Conn, msg: dict[str, Any]) -> None:
@@ -336,14 +421,14 @@ class SignalingHub:
         assert conn.conn_id is not None
         self.host_clients.setdefault(host_id, set()).add(conn.conn_id)
         self.client_hosts.setdefault(conn.conn_id, set()).add(host_id)
-        await self.safe_send(
-            host,
-            {
-                "type": "client_connect",
-                "clientId": conn.conn_id,
-                "clientIp": _client_ip(conn.ws),
-            },
-        )
+        payload: dict[str, Any] = {
+            "type": "client_connect",
+            "clientId": conn.conn_id,
+            "clientIp": _client_ip(conn.ws),
+        }
+        if self._include_ice_servers():
+            payload["iceServers"] = self.ice_servers_for(f"h-{host_id}", host.ws)
+        await self.safe_send(host, payload)
 
     async def handle_offer(self, conn: Conn, msg: dict[str, Any]) -> None:
         target_id = msg.get("targetId")
@@ -353,10 +438,14 @@ class SignalingHub:
                 conn.ws, "invalid_message", f"Unknown targetId '{target_id}'"
             )
             return
-        await self.safe_send(
-            target,
-            {"type": "offer", "hostId": conn.conn_id, "sdp": msg.get("sdp")},
-        )
+        payload: dict[str, Any] = {
+            "type": "offer",
+            "hostId": conn.conn_id,
+            "sdp": msg.get("sdp"),
+        }
+        if self._include_ice_servers():
+            payload["iceServers"] = self.ice_servers_for(target_id, target.ws)
+        await self.safe_send(target, payload)
 
     async def handle_answer(self, conn: Conn, msg: dict[str, Any]) -> None:
         host_id = msg.get("hostId")
@@ -479,6 +568,15 @@ class SignalingHub:
                     )
 
 
+def _local_ips_cache() -> set[str]:
+    ips: set[str] = {"127.0.0.1", "::1"}
+    for ip, _version in detect_local_addresses():
+        norm = normalize_ip(ip)
+        if norm:
+            ips.add(norm)
+    return ips
+
+
 def create_app(
     token: str | None = None,
     web_dir: Path | str | None = None,
@@ -488,6 +586,12 @@ def create_app(
     lockout_seconds: int | None = None,
     stun_port: int = 0,
     stun_bind_host: str = "0.0.0.0",
+    host_tokens: list[str] | set[str] | None = None,
+    enable_turn: bool = False,
+    turn_host: str | None = None,
+    turn_min_port: int = 50000,
+    turn_max_port: int = 50031,
+    turn_secret: str | None = None,
 ) -> FastAPI:
     if max_auth_failures is None:
         max_auth_failures = _env_int("CAMPUSDESK_MAX_AUTH_FAILURES", 5)
@@ -500,29 +604,71 @@ def create_app(
         rate_limiter=AuthRateLimiter(
             max_failures=max_auth_failures, lockout_seconds=lockout_seconds
         ),
+        host_tokens=host_tokens,
+        turn_host=turn_host,
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.stun_transport = None
         app.state.stun_port_bound = None
+        app.state.turn_server = None
+        turn_srv: StunTurnServer | None = None
         if stun_port and stun_port > 0:
             loop = asyncio.get_running_loop()
-            try:
-                transport, _ = await loop.create_datagram_endpoint(
-                    StunUdpProtocol, local_addr=(stun_bind_host, stun_port)
+            if enable_turn:
+                resolved_turn_host = turn_host or pick_best_lan_ipv4()
+                secret_bytes = turn_secret.encode("utf-8") if turn_secret else None
+                turn_srv = StunTurnServer(
+                    bind_host=stun_bind_host,
+                    port=stun_port,
+                    enable_turn=True,
+                    relay_bind_host=stun_bind_host,
+                    relay_advertise_ip=resolved_turn_host,
+                    relay_min_port=turn_min_port,
+                    relay_max_port=turn_max_port,
+                    credential_factory=TurnCredentialFactory(secret=secret_bytes),
+                    peer_policy=hub.is_turn_peer_allowed,
                 )
-                app.state.stun_transport = transport
-                app.state.stun_port_bound = transport.get_extra_info("sockname")[1]
-            except OSError as exc:
-                print(
-                    f"Warning: built-in STUN server could not bind "
-                    f"{stun_bind_host}:{stun_port}: {exc}",
-                    file=sys.stderr,
-                )
+                try:
+                    await turn_srv.start(loop)
+                    hub.turn_server = turn_srv
+                    app.state.turn_server = turn_srv
+                    app.state.stun_port_bound = turn_srv.port_bound
+                except OSError as exc:
+                    print(
+                        f"Warning: built-in STUN/TURN server could not bind "
+                        f"{stun_bind_host}:{stun_port}: {exc}",
+                        file=sys.stderr,
+                    )
+                    try:
+                        turn_srv.close()
+                    except Exception:
+                        pass
+                    turn_srv = None
+            else:
+                try:
+                    transport, _ = await loop.create_datagram_endpoint(
+                        StunUdpProtocol, local_addr=(stun_bind_host, stun_port)
+                    )
+                    app.state.stun_transport = transport
+                    app.state.stun_port_bound = transport.get_extra_info("sockname")[1]
+                except OSError as exc:
+                    print(
+                        f"Warning: built-in STUN server could not bind "
+                        f"{stun_bind_host}:{stun_port}: {exc}",
+                        file=sys.stderr,
+                    )
         try:
             yield
         finally:
+            if turn_srv is not None:
+                try:
+                    turn_srv.close()
+                except Exception:
+                    pass
+                hub.turn_server = None
+                app.state.turn_server = None
             transport = getattr(app.state, "stun_transport", None)
             if transport is not None:
                 try:
@@ -748,6 +894,9 @@ def print_banner(
     hub: SignalingHub,
     stun_port: int = 0,
     stun_advertised: str | None = None,
+    turn_enabled: bool = False,
+    turn_min_port: int = 50000,
+    turn_max_port: int = 50031,
 ) -> None:
     line = "=" * 62
     print(line)
@@ -757,12 +906,22 @@ def print_banner(
     print(f" Token        : {hub.token}")
     print(f" ICE servers  : {hub.ice_servers or 'none (direct LAN host candidates)'}")
     if stun_port and stun_port > 0:
+        label = "STUN+TURN" if turn_enabled else "STUN"
         if stun_advertised:
-            print(f" Built-in STUN: udp://{stun_advertised}:{stun_port}")
+            print(f" Built-in {label}: udp://{stun_advertised}:{stun_port}")
         else:
-            print(f" Built-in STUN: UDP port {stun_port} (no LAN IPv4 advertised)")
+            print(f" Built-in {label}: UDP port {stun_port} (no LAN IPv4 advertised)")
+        if turn_enabled:
+            print(
+                f" TURN relay   : UDP ports {turn_min_port}-{turn_max_port} "
+                f"(short-lived credentials issued on auth)"
+            )
     else:
         print(" Built-in STUN: disabled")
+    if hub.host_tokens:
+        print(f" Host token   : configured ({len(hub.host_tokens)} restricted, register only)")
+    else:
+        print(" Host token   : not configured (master token only)")
     print("-" * 62)
     print(" Open on another Windows PC or iPad:")
     for ip, version in detect_local_addresses():
@@ -803,7 +962,43 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Advertised LAN IP for built-in STUN server (default: auto-detected LAN IPv4)",
     )
+    parser.add_argument(
+        "--host-token",
+        default=os.environ.get("CAMPUSDESK_HOST_TOKEN", ""),
+        help="Comma-separated restricted host-only tokens accepted only by host register (default env CAMPUSDESK_HOST_TOKEN)",
+    )
+    parser.add_argument(
+        "--no-turn",
+        action="store_true",
+        help="Disable built-in TURN relay while keeping STUN enabled",
+    )
+    parser.add_argument(
+        "--turn-host",
+        default=None,
+        help="Advertised IP for built-in TURN relay (default: --stun-host or auto-detected LAN IPv4)",
+    )
+    parser.add_argument(
+        "--turn-min-port",
+        type=int,
+        default=50000,
+        help="Lowest UDP relay port for built-in TURN (default 50000)",
+    )
+    parser.add_argument(
+        "--turn-max-port",
+        type=int,
+        default=50031,
+        help="Highest UDP relay port for built-in TURN (default 50031)",
+    )
+    parser.add_argument(
+        "--turn-secret",
+        default=os.environ.get("CAMPUSDESK_TURN_SECRET", ""),
+        help="Shared secret for TURN short-lived credentials (default env CAMPUSDESK_TURN_SECRET; random if unset)",
+    )
     return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
 
 
 def _normalize_ice_urls(urls: Any) -> tuple[str, ...]:
@@ -835,20 +1030,32 @@ def build_ice_servers(stun_arg: str | None, stun_port: int, stun_host: str | Non
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     if bool(args.ssl_cert) != bool(args.ssl_key):
         print("Error: --ssl-cert and --ssl-key must be provided together", file=sys.stderr)
         return 2
+
+    host_tokens = [t.strip() for t in (args.host_token or "").split(",") if t.strip()]
+    enable_turn = args.stun_port > 0 and not args.no_turn
+    turn_host = args.turn_host or args.stun_host
 
     ice_servers = build_ice_servers(args.stun, args.stun_port, args.stun_host)
     app = create_app(
         token=args.token,
         ice_servers=ice_servers,
         stun_port=args.stun_port,
+        host_tokens=host_tokens,
+        enable_turn=enable_turn,
+        turn_host=turn_host,
+        turn_min_port=args.turn_min_port,
+        turn_max_port=args.turn_max_port,
+        turn_secret=args.turn_secret or None,
     )
 
     use_ssl = bool(args.ssl_cert and args.ssl_key)
-    stun_advertised = args.stun_host or pick_best_lan_ipv4() if args.stun_port > 0 else None
+    stun_advertised = (
+        args.stun_host or pick_best_lan_ipv4() if args.stun_port > 0 else None
+    )
     print_banner(
         args.host,
         args.port,
@@ -856,6 +1063,9 @@ def main(argv: list[str] | None = None) -> int:
         app.state.hub,
         stun_port=args.stun_port,
         stun_advertised=stun_advertised,
+        turn_enabled=enable_turn,
+        turn_min_port=args.turn_min_port,
+        turn_max_port=args.turn_max_port,
     )
 
     import uvicorn

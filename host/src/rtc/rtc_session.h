@@ -30,6 +30,12 @@ struct RtcSessionStats {
     uint64_t maxRtpBytes = 0;
 };
 
+struct IceServerConfig {
+    std::string url;
+    std::string username;
+    std::string credential;
+};
+
 // Owns one client's libdatachannel PeerConnection, sendonly H.264 video track,
 // and the "mouse-move" / "control" DataChannels.
 class RtcSession {
@@ -66,7 +72,7 @@ public:
         std::function<void(const uint8_t* data, size_t size)> onFileBinary;
     };
 
-    RtcSession(std::string clientId, std::vector<std::string> iceServers, Callbacks callbacks,
+    RtcSession(std::string clientId, std::vector<IceServerConfig> iceServers, Callbacks callbacks,
                bool verbose = false);
     ~RtcSession();
     RtcSession(const RtcSession&) = delete;
@@ -114,7 +120,7 @@ private:
     void emitDiag(const std::string& line);
 
     std::string m_clientId;
-    std::vector<std::string> m_iceServers;
+    std::vector<IceServerConfig> m_iceServers;
     Callbacks m_callbacks;
     bool m_verbose = false;
 

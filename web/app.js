@@ -150,6 +150,7 @@ const state = {
   pendingCandidates: [],
   iceServers: [],
   configLoaded: false,
+  authedIceServers: false,
   media: { w: 0, h: 0 },
   monitor: null,
   monitors: [],
@@ -291,12 +292,22 @@ function wsUrl() {
   return `${proto}//${location.host}/ws`;
 }
 
+function applyAuthenticatedIceServers(list) {
+  if (Array.isArray(list) && list.length > 0) {
+    state.iceServers = list;
+    state.configLoaded = true;
+    state.authedIceServers = true;
+  }
+}
+
 async function loadConfig() {
   try {
     const res = await fetch('/api/config', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data.iceServers)) state.iceServers = data.iceServers;
+      if (!state.authedIceServers && Array.isArray(data.iceServers)) {
+        state.iceServers = data.iceServers;
+      }
     }
   } catch (err) {
     console.warn('Failed to load /api/config', err);
@@ -476,6 +487,7 @@ function connectToServer() {
   clearWsTimers();
 
   state.authed = false;
+  state.authedIceServers = false;
   state.clientId = null;
   state.wsReady = false;
   state.hosts = [];
@@ -550,6 +562,7 @@ function connectToServer() {
     state.ws = null;
     state.wsReady = false;
     state.authed = false;
+    state.authedIceServers = false;
     state.clientId = null;
     resetConnectButton('Reconnect');
     if (state.inSession) {
@@ -595,6 +608,9 @@ function handleSignal(raw) {
     case 'auth_ok':
       state.authed = true;
       state.clientId = msg.clientId || null;
+      if (Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
+        applyAuthenticatedIceServers(msg.iceServers);
+      }
       clearWsTimers();
       startWsHeartbeat();
       els.btnConnect.disabled = false;
@@ -620,6 +636,9 @@ function handleSignal(raw) {
       break;
 
     case 'offer':
+      if (Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
+        applyAuthenticatedIceServers(msg.iceServers);
+      }
       handleOffer(msg);
       break;
 

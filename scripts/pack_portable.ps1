@@ -25,7 +25,14 @@
     fallbacks next). When omitted, auto-detects LAN IP + Tailscale IP.
 
 .PARAMETER HubToken
-    Optional explicit Hub token for -Preconfigure. Defaults to logs\.campusdesk_token.
+    Optional explicit Hub token for -Preconfigure. When omitted and -UseMasterToken
+    is not set, logs\.campusdesk_host_token is used (auto-generated and saved when
+    missing) so target PCs only receive a restricted host-only token.
+
+.PARAMETER UseMasterToken
+    With -Preconfigure, embed the master token from logs\.campusdesk_token instead
+    of the restricted host-only token. The resulting zip grants full web/client
+    access to the Hub and must NOT be shared publicly.
 
 .PARAMETER HubPort
     Hub signaling port for -Preconfigure (default: 8080).
@@ -48,6 +55,7 @@ param(
     [switch]$Preconfigure,
     [string[]]$HubIps = @(),
     [string]$HubToken = "",
+    [switch]$UseMasterToken,
     [int]$HubPort = 8080,
     [switch]$HubHttps,
     [string]$OutputPath = ""
@@ -55,6 +63,17 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
+
+function New-StrongToken {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $bytes = New-Object byte[] 24
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    return ([Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_').TrimEnd('='))
+}
 
 $DefaultHubIp = $DefaultHubIp.Trim()
 if (-not [string]::IsNullOrWhiteSpace($DefaultHubIp) -and $DefaultHubIp -notmatch '^[A-Za-z0-9\.\-:_\[\]\%]+$') {
@@ -128,6 +147,7 @@ if (-not (Test-Path -LiteralPath $HostExe)) {
 
 $RequiredFiles = @(
     "server\main.py",
+    "server\turn_server.py",
     "server\gen_cert.py",
     "server\requirements.txt",
     "scripts\start_campusdesk.ps1",
@@ -152,6 +172,7 @@ if (-not (Test-Path -LiteralPath $WebDir)) {
 $PreconfigPrimaryIp = ""
 $PreconfigFallbackIps = @()
 $PreconfigToken = ""
+$PreconfigTokenKind = ""
 
 if ($Preconfigure) {
     $resolvedIps = New-Object System.Collections.Generic.List[string]
@@ -183,15 +204,34 @@ if ($Preconfigure) {
     }
 
     $PreconfigToken = $HubToken.Trim()
-    if ([string]::IsNullOrWhiteSpace($PreconfigToken)) {
-        $tokenFile = Join-Path $Root "logs\.campusdesk_token"
-        if (Test-Path -LiteralPath $tokenFile) {
-            $PreconfigToken = ([System.IO.File]::ReadAllText($tokenFile)).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($PreconfigToken)) {
+        $PreconfigTokenKind = "explicit"
+    } elseif ($UseMasterToken) {
+        $masterTokenFile = Join-Path $Root "logs\.campusdesk_token"
+        if (Test-Path -LiteralPath $masterTokenFile) {
+            $PreconfigToken = ([System.IO.File]::ReadAllText($masterTokenFile)).Trim()
         }
-    }
-    if ([string]::IsNullOrWhiteSpace($PreconfigToken)) {
-        Write-Host "[ERROR] -Preconfigure requires a Hub token (logs\.campusdesk_token not found and -HubToken not provided)." -ForegroundColor Red
-        exit 1
+        if ([string]::IsNullOrWhiteSpace($PreconfigToken)) {
+            Write-Host "[ERROR] -Preconfigure -UseMasterToken requires logs\.campusdesk_token (or pass -HubToken)." -ForegroundColor Red
+            exit 1
+        }
+        $PreconfigTokenKind = "master"
+    } else {
+        $hostTokenFile = Join-Path $Root "logs\.campusdesk_host_token"
+        if (Test-Path -LiteralPath $hostTokenFile) {
+            $PreconfigToken = ([System.IO.File]::ReadAllText($hostTokenFile)).Trim()
+        }
+        if ([string]::IsNullOrWhiteSpace($PreconfigToken)) {
+            $PreconfigToken = New-StrongToken
+            $hostTokenDir = Split-Path -Parent $hostTokenFile
+            if (-not (Test-Path -LiteralPath $hostTokenDir)) {
+                [void][System.IO.Directory]::CreateDirectory($hostTokenDir)
+            }
+            $utf8NoBomToken = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($hostTokenFile, $PreconfigToken, $utf8NoBomToken)
+            Write-Host ("[CampusDesk] Generated host-only token and saved: {0}" -f $hostTokenFile) -ForegroundColor DarkGray
+        }
+        $PreconfigTokenKind = "host-only"
     }
 }
 
@@ -540,7 +580,16 @@ $QuickGuideLines = @(
         "   - 本包已预置中心机地址 (" + $PreconfigPrimaryIp + $(if ($PreconfigFallbackIps.Count -gt 0) { "，备用 " + ($PreconfigFallbackIps -join ", ") } else { "" }) + ") 与 Token，双击即可零输入自动连接！"
     } else {
         "   - 首次运行会提示输入中心机 IP、Token 和本机显示名称，之后自动保存到 hub_config.json，以后双击零输入。"
-    }),
+    })
+)
+if ($Preconfigure) {
+    if ($PreconfigTokenKind -eq "host-only") {
+        $QuickGuideLines += "   - Token: 内置受限 HOST-ONLY 令牌（restricted HOST-ONLY token embedded — safe for lab/shared PCs, CANNOT log into web UI or control your Hub PC!）"
+    } else {
+        $QuickGuideLines += "   - Token: 内置主令牌 (master) — 可完全访问中心机，切勿公开分享此压缩包 / do NOT share publicly!"
+    }
+}
+$QuickGuideLines += @(
     "   - 如主地址不通且已配置 Tailscale 备用地址，脚本会自动无缝切换。",
     "   - 看到 'signaling: registered as host ...' 后，回到平板/笔记本打开中心机网页，在 ONLINE HOSTS 列表里直接点这台电脑即可控制。",
     "",
@@ -570,7 +619,7 @@ try {
 
     Copy-Item -LiteralPath $HostExe -Destination (Join-Path $StageDir "host\build\campusdesk_host.exe") -Force
 
-    foreach ($f in @("main.py", "gen_cert.py", "requirements.txt")) {
+    foreach ($f in @("main.py", "turn_server.py", "gen_cert.py", "requirements.txt")) {
         Copy-Item -LiteralPath (Join-Path $Root ("server\" + $f)) -Destination (Join-Path $StageDir ("server\" + $f)) -Force
     }
 
@@ -640,7 +689,13 @@ if ($Preconfigure) {
     if ($PreconfigFallbackIps.Count -gt 0) {
         Write-Host (" Auto-fallback: {0}" -f ($PreconfigFallbackIps -join ", "))
     }
-    Write-Host " Token: <embedded from local Hub — do NOT upload this zip publicly>" -ForegroundColor Yellow
+    if ($PreconfigTokenKind -eq "host-only") {
+        Write-Host " Token: <restricted HOST-ONLY token embedded — safe for lab/shared PCs, CANNOT log into web UI or control your Hub PC!>" -ForegroundColor Green
+    } elseif ($PreconfigTokenKind -eq "master") {
+        Write-Host " Token: <embedded MASTER token from logs\.campusdesk_token — grants full access, do NOT share publicly!>" -ForegroundColor Yellow
+    } else {
+        Write-Host " Token: <explicit -HubToken embedded — do NOT upload this zip publicly!>" -ForegroundColor Yellow
+    }
 }
 Write-Host ("=" * 64) -ForegroundColor Cyan
 Write-Host ""

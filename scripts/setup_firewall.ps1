@@ -15,6 +15,13 @@
 .PARAMETER StunPort
     Inbound UDP port for the built-in STUN server (default: 3478; 0 to skip).
 
+.PARAMETER TurnMinPort
+    First inbound UDP port of the built-in TURN relay range (default: 50000;
+    set both TurnMinPort and TurnMaxPort to 0 to skip the TURN relay rule).
+
+.PARAMETER TurnMaxPort
+    Last inbound UDP port of the built-in TURN relay range (default: 50031).
+
 .PARAMETER Remove
     Remove all CampusDesk-* firewall rules created by this script.
 
@@ -31,6 +38,8 @@
 param(
     [int]$Port = 8080,
     [int]$StunPort = 3478,
+    [int]$TurnMinPort = 50000,
+    [int]$TurnMaxPort = 50031,
     [switch]$Remove,
     [string[]]$AllowedSubnets = @(
         "127.0.0.1",
@@ -54,6 +63,12 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 if ($StunPort -lt 0 -or $StunPort -gt 65535) {
     Write-Host ("[ERROR] Invalid -StunPort {0} (expected 0 to disable or 1..65535)." -f $StunPort) -ForegroundColor Red
     exit 1
+}
+if (-not ($TurnMinPort -eq 0 -and $TurnMaxPort -eq 0)) {
+    if ($TurnMinPort -lt 1024 -or $TurnMaxPort -gt 65535 -or $TurnMinPort -gt $TurnMaxPort) {
+        Write-Host ("[ERROR] Invalid -TurnMinPort {0} / -TurnMaxPort {1} (set both to 0 to disable, or 1024 <= min <= max <= 65535)." -f $TurnMinPort, $TurnMaxPort) -ForegroundColor Red
+        exit 1
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -146,7 +161,7 @@ if ($StunPort -gt 0) {
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         try {
             New-NetFirewallRule -DisplayName $stunRuleName `
-                -Description "CampusDesk: allow inbound UDP $StunPort (STUN) from campus LAN and Tailscale only" `
+                -Description "CampusDesk: allow inbound UDP $StunPort (STUN/TURN) from campus LAN and Tailscale only" `
                 -Direction Inbound `
                 -Protocol UDP `
                 -LocalPort $StunPort `
@@ -174,13 +189,62 @@ if ($StunPort -gt 0) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Create scoped inbound UDP allow rule for built-in TURN relay range
+# ---------------------------------------------------------------------------
+$turnRuleName = "CampusDesk-Turn-Relay-Allow-$TurnMinPort-$TurnMaxPort"
+$turnRuleCreated = $false
+if ($StunPort -gt 0 -and $TurnMinPort -gt 0) {
+    $turnSubnets = @($effectiveSubnets)
+    $turnLastErr = $null
+    $turnPortRange = "{0}-{1}" -f $TurnMinPort, $TurnMaxPort
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            New-NetFirewallRule -DisplayName $turnRuleName `
+                -Description "CampusDesk: allow inbound UDP $turnPortRange (TURN relay) from campus LAN and Tailscale only" `
+                -Direction Inbound `
+                -Protocol UDP `
+                -LocalPort $turnPortRange `
+                -Action Allow `
+                -RemoteAddress $turnSubnets `
+                -Profile Any -ErrorAction Stop | Out-Null
+            $turnRuleCreated = $true
+            break
+        } catch {
+            $turnLastErr = $_
+            if ($attempt -eq 0) {
+                $turnSubnets = @($turnSubnets | Where-Object { $_ -ne "::1" })
+            } elseif ($attempt -eq 1) {
+                $turnSubnets = @($turnSubnets | Where-Object { $_ -ne "127.0.0.1" -and $_ -ne "::1" })
+            } else {
+                break
+            }
+        }
+    }
+    if (-not $turnRuleCreated) {
+        $msg = ""
+        if ($null -ne $turnLastErr) { $msg = $turnLastErr.Exception.Message }
+        Write-Host ("[ERROR] Failed to create firewall rule {0}: {1}" -f $turnRuleName, $msg) -ForegroundColor Red
+        exit 1
+    }
+}
+
 Write-Host ""
 Write-Host ("[CampusDesk] Created inbound ALLOW rule: {0}" -f $ruleName) -ForegroundColor Green
 if ($stunRuleCreated) {
     Write-Host ("[CampusDesk] Created inbound ALLOW rule: {0}" -f $stunRuleName) -ForegroundColor Green
 }
-$udpPortText = if ($StunPort -gt 0) { [string]$StunPort } else { "disabled" }
-Write-Host ("            Ports   : TCP {0}, UDP {1}" -f $Port, $udpPortText)
+if ($turnRuleCreated) {
+    Write-Host ("[CampusDesk] Created inbound ALLOW rule: {0}" -f $turnRuleName) -ForegroundColor Green
+}
+$portTexts = @("TCP {0}" -f $Port)
+if ($StunPort -gt 0) {
+    $portTexts += "UDP {0} (STUN/TURN)" -f $StunPort
+}
+if ($turnRuleCreated) {
+    $portTexts += "UDP {0}-{1} (TURN Relay)" -f $TurnMinPort, $TurnMaxPort
+}
+Write-Host ("            Ports   : {0}" -f ($portTexts -join ", "))
 Write-Host ("            Profile : Any")
 Write-Host "            Allowed remote addresses:"
 foreach ($subnet in $effectiveSubnets) {

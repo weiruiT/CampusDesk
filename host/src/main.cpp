@@ -337,23 +337,31 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-std::vector<std::string> parseIceServersJson(const nlohmann::json& arr) {
-    std::vector<std::string> out;
+std::vector<IceServerConfig> parseIceServersJson(const nlohmann::json& arr) {
+    std::vector<IceServerConfig> out;
     if (!arr.is_array()) return out;
+    auto addUrl = [&out](const std::string& url, const std::string& username,
+                         const std::string& credential) {
+        if (!url.empty()) out.push_back(IceServerConfig{url, username, credential});
+    };
     for (const auto& entry : arr) {
         if (entry.is_string()) {
-            const std::string url = entry.get<std::string>();
-            if (!url.empty()) out.push_back(url);
+            addUrl(entry.get<std::string>(), "", "");
         } else if (entry.is_object() && entry.contains("urls")) {
+            const std::string username = entry.contains("username") && entry["username"].is_string()
+                                             ? entry["username"].get<std::string>()
+                                             : std::string();
+            const std::string credential =
+                entry.contains("credential") && entry["credential"].is_string()
+                    ? entry["credential"].get<std::string>()
+                    : std::string();
             const auto& urls = entry["urls"];
             if (urls.is_string()) {
-                const std::string url = urls.get<std::string>();
-                if (!url.empty()) out.push_back(url);
+                addUrl(urls.get<std::string>(), username, credential);
             } else if (urls.is_array()) {
                 for (const auto& u : urls) {
                     if (!u.is_string()) continue;
-                    const std::string url = u.get<std::string>();
-                    if (!url.empty()) out.push_back(url);
+                    addUrl(u.get<std::string>(), username, credential);
                 }
             }
         }
@@ -1109,13 +1117,48 @@ int runSelfTest(const Options& opt) {
                 (!clipImgOk && !clipImgErr.empty()) ? " - " : "",
                 (!clipImgOk && !clipImgErr.empty()) ? clipImgErr.c_str() : "");
 
+    bool iceServerParseOk = true;
+    {
+        const auto mixed = nlohmann::json::parse(R"([
+            "stun:stun.example.com:3478",
+            {"urls": "stun:stun2.example.com:3478"},
+            {"urls": ["turn:turn.example.com:3478?transport=udp", "turns:turn.example.com:5349?transport=tcp"],
+             "username": "1798710000:h-xu",
+             "credential": "Ab+c/d=="}
+        ])");
+        const auto parsed = parseIceServersJson(mixed);
+        if (parsed.size() != 4) iceServerParseOk = false;
+        if (iceServerParseOk) {
+            if (parsed[0].url != "stun:stun.example.com:3478" || !parsed[0].username.empty() ||
+                !parsed[0].credential.empty()) {
+                iceServerParseOk = false;
+            }
+            if (parsed[1].url != "stun:stun2.example.com:3478" || !parsed[1].username.empty() ||
+                !parsed[1].credential.empty()) {
+                iceServerParseOk = false;
+            }
+            if (parsed[2].url != "turn:turn.example.com:3478?transport=udp" ||
+                parsed[2].username != "1798710000:h-xu" ||
+                parsed[2].credential != "Ab+c/d==") {
+                iceServerParseOk = false;
+            }
+            if (parsed[3].url != "turns:turn.example.com:5349?transport=tcp" ||
+                parsed[3].username != "1798710000:h-xu" ||
+                parsed[3].credential != "Ab+c/d==") {
+                iceServerParseOk = false;
+            }
+        }
+        std::printf("[self-test] ICE server parse (STUN+TURN auth): %s\n",
+                    iceServerParseOk ? "OK" : "FAIL");
+    }
+
     const bool profileValid = (spsProfileIdc == 0x42);
     const bool pixelsValid = haveFrameStats && lastNonBlackPixels > 0;
     const bool pass = !fatalError && capturedFrames >= 1 && encodedFrames >= 1 &&
                       keyframeCount >= 1 && annexBValid && allKeyframesValid &&
                       allNonKeyframesValid && nalsFiltered && firstKeyframeValid && keymapOk &&
                       profileValid && pixelsValid && mtuOk && ftOk && clipImgOk &&
-                      cursorTelemetryOk && rtpClockOk;
+                      cursorTelemetryOk && rtpClockOk && iceServerParseOk;
     std::printf("[self-test] %s\n", pass ? "PASSED" : "FAILED");
     std::fflush(stdout);
 
@@ -1466,20 +1509,28 @@ int main(int argc, char** argv) {
     bool wsConnecting = false;
     uint64_t wsGen = 0;
     Clock::time_point nextWsAttempt = Clock::now();
-    std::vector<std::string> serverStun;
+    std::vector<IceServerConfig> serverIceServers;
 
-    auto effectiveStunServers = [&]() {
-        std::vector<std::string> merged;
-        merged.reserve(opt.stun.size() + serverStun.size());
-        auto addUnique = [&merged](const std::string& url) {
-            if (std::find(merged.begin(), merged.end(), url) == merged.end()) {
-                merged.push_back(url);
-            }
+    auto effectiveIceServers =
+        [&](const std::vector<IceServerConfig>* overrideServerIce = nullptr) {
+            const std::vector<IceServerConfig>& serverIce =
+                (overrideServerIce && !overrideServerIce->empty()) ? *overrideServerIce
+                                                                   : serverIceServers;
+            std::vector<IceServerConfig> merged;
+            merged.reserve(opt.stun.size() + serverIce.size());
+            auto addUnique = [&merged](const IceServerConfig& entry) {
+                if (entry.url.empty()) return;
+                for (const auto& existing : merged) {
+                    if (existing.url == entry.url && existing.username == entry.username) {
+                        return;
+                    }
+                }
+                merged.push_back(entry);
+            };
+            for (const auto& url : opt.stun) addUnique(IceServerConfig{url, "", ""});
+            for (const auto& entry : serverIce) addUnique(entry);
+            return merged;
         };
-        for (const auto& url : opt.stun) addUnique(url);
-        for (const auto& url : serverStun) addUnique(url);
-        return merged;
-    };
 
     auto closeAllSessions = [&]() {
         for (auto& kv : fileManagers) {
@@ -1580,12 +1631,12 @@ int main(int argc, char** argv) {
         }
         const std::string type = j.value("type", std::string());
         if (type == "registered") {
-            serverStun.clear();
+            serverIceServers.clear();
             if (j.contains("iceServers")) {
-                serverStun = parseIceServersJson(j["iceServers"]);
+                serverIceServers = parseIceServersJson(j["iceServers"]);
             }
-            logLine("signaling: registered as host %s (%s) serverStun=%zu", opt.hostId.c_str(),
-                    opt.hostName.c_str(), serverStun.size());
+            logLine("signaling: registered as host %s (%s) serverIce=%zu", opt.hostId.c_str(),
+                    opt.hostName.c_str(), serverIceServers.size());
         } else if (type == "client_connect") {
             const std::string clientId = j.value("clientId", std::string());
             if (clientId.empty()) {
@@ -1625,8 +1676,16 @@ int main(int argc, char** argv) {
                 input.releaseAll();
             }
             clientIps[clientId] = clientIp;
+            std::vector<IceServerConfig> iceServers;
+            if (j.contains("iceServers")) {
+                auto sessionIce = parseIceServersJson(j["iceServers"]);
+                iceServers = effectiveIceServers(&sessionIce);
+            } else {
+                iceServers = effectiveIceServers(nullptr);
+            }
+            const size_t sessionIceCount = iceServers.size();
             auto ftSlot = std::make_shared<std::weak_ptr<FileTransferManager>>();
-            auto session = std::make_shared<RtcSession>(clientId, effectiveStunServers(),
+            auto session = std::make_shared<RtcSession>(clientId, std::move(iceServers),
                                                         buildCallbacks(clientId, ftSlot),
                                                         opt.verbose);
             {
@@ -1687,8 +1746,8 @@ int main(int argc, char** argv) {
             if (hadNoSessions) {
                 lastKeyframeSentAt = Clock::time_point{};
             }
-            logLine("signaling: client %s connecting (ip=%s), creating offer", clientId.c_str(),
-                    clientIp.c_str());
+            logLine("signaling: client %s connecting (ip=%s) iceServers=%zu, creating offer",
+                    clientId.c_str(), clientIp.c_str(), sessionIceCount);
             if (!session->start()) {
                 logLine("failed to start WebRTC session for %s", clientId.c_str());
                 sessions.erase(clientId);
@@ -1804,7 +1863,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(signalMutex);
             signalQueue.clear();
         }
-        serverStun.clear();
+        serverIceServers.clear();
         nextWsAttempt = Clock::now() + std::chrono::seconds(3);
     };
 
